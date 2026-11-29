@@ -609,16 +609,27 @@ const RECEIVED_FILE: &str = "received";
 const RECEIVED_LIST: usize = 5;
 /// How much of the log's end is read: a sender decides how long the log gets.
 const RECEIVED_TAIL: u64 = 64 * 1024;
+/// Upload starts `watch` remembers; an abandoned upload's start ages out.
+const STARTS_KEPT: usize = 16;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Arrival {
     path: String,
+    /// When `handle` noted it: the panel's unseen dot needs arrival order, not start order.
     time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preview: Option<String>,
 }
 
-fn note_arrival(dir: &Path, f: &Path, preview: Option<&Path>, time: u64) {
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn note_arrival(dir: &Path, f: &Path, preview: Option<&Path>, time: u64, started: Option<u64>) {
     use std::os::unix::fs::OpenOptionsExt;
     let Some(path) = f.to_str() else {
         return;
@@ -626,6 +637,7 @@ fn note_arrival(dir: &Path, f: &Path, preview: Option<&Path>, time: u64) {
     let arrival = Arrival {
         path: path.to_owned(),
         time,
+        started,
         preview: preview.and_then(Path::to_str).map(str::to_owned),
     };
     let Ok(record) = serde_json::to_string(&arrival) else {
@@ -709,8 +721,18 @@ pub fn cmd_received(args: &[OsString]) -> i32 {
 /// treats the timeout as a floor of 5 s for low urgency, and this toast is
 /// the only place the name of what landed appears.
 pub fn cmd_handle(args: &[OsString]) -> i32 {
+    const USAGE: &str = "usage: omdrop handle [--started MS] FILE";
+    let (started, args) = match args {
+        [flag, ms, rest @ ..] if flag == "--started" => {
+            match ms.to_str().and_then(|ms| ms.parse::<u64>().ok()) {
+                Some(ms) => (Some(ms), rest),
+                None => die(USAGE),
+            }
+        }
+        _ => (None, args),
+    };
     let Some(f) = args.first().filter(|a| !a.is_empty()) else {
-        die("usage: omdrop handle FILE");
+        die(USAGE);
     };
     let f = Path::new(f);
     copy_to_clipboard(f);
@@ -729,9 +751,8 @@ pub fn cmd_handle(args: &[OsString]) -> i32 {
         &ctx().state_dir(),
         f,
         image.as_deref(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        unix_millis(),
+        started,
     );
     let where_ = tildify(&dirname(f.as_os_str()).to_string_lossy());
     let what = if have("wl-copy") {
@@ -772,7 +793,7 @@ pub fn cmd_handle(args: &[OsString]) -> i32 {
 
 /// Follow the receiver's own log rather than the folder: it names the files
 /// it stored, and an unrelated download landing there cannot fool it. Only
-/// the receiver's own two records count, matched whole, and only names that
+/// the receiver's own records count, matched whole, and only names that
 /// are regular files directly inside the download folder are acted on: a
 /// sender's text can reach the log, and must never point this at anything else.
 pub fn cmd_watch(args: &[String]) -> i32 {
@@ -797,6 +818,7 @@ pub fn cmd_watch(args: &[String]) -> i32 {
     let mut handlers: Vec<Child> = Vec::new();
     // Transfers with an announced file, for --once.
     let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut starts: std::collections::VecDeque<(String, u64)> = std::collections::VecDeque::new();
     // The radio backend may end the window before the computer sleeps, and
     // nothing else brings it back (window::cmd_resume). This process lives
     // exactly as long as the window, and it wakes every second.
@@ -821,9 +843,32 @@ pub fn cmd_watch(args: &[String]) -> i32 {
             crate::proc::Read1::Eof | crate::proc::Read1::Signal => break,
         };
         handlers.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
-        let Some(names) = std::str::from_utf8(&line).ok().and_then(arrivals) else {
+        let Ok(line) = std::str::from_utf8(&line) else {
             continue;
         };
+        if let Some(tid) = upload_began(line) {
+            starts.retain(|(t, _)| t != tid);
+            if starts.len() == STARTS_KEPT {
+                starts.pop_front();
+            }
+            starts.push_back((tid.to_owned(), unix_millis()));
+            continue;
+        }
+        let Some(names) = arrivals(line) else {
+            continue;
+        };
+        let started = match &names {
+            // A link is stored as its Ask is answered: the whole transfer.
+            ArrivalNames::Link(_) => Some(unix_millis()),
+            ArrivalNames::Stored { tid, last, .. } => {
+                let started = starts.iter().find(|(t, _)| t == tid).map(|&(_, ms)| ms);
+                if *last {
+                    starts.retain(|(t, _)| t != tid);
+                }
+                started
+            }
+        };
+        let started = started.map(|ms| ms.to_string());
         let (found, missing) = resolve_arrivals(Path::new(&dir), &names);
         for name in missing {
             errln!("omdrop watch: receiver named '{name}', which is not a file in {dir}; ignored");
@@ -831,6 +876,11 @@ pub fn cmd_watch(args: &[String]) -> i32 {
         let self_exe = ctx().command_path().as_os_str();
         for path in &found {
             outln!("omdrop watch: announcing {}", path.display());
+            let mut handle: Vec<&OsStr> = vec!["handle".as_ref()];
+            if let Some(ms) = &started {
+                handle.extend::<[&OsStr; 2]>(["--started".as_ref(), ms.as_ref()]);
+            }
+            handle.push(path.as_os_str());
             // In its own transient unit, like `off` below: stopping this
             // service (`off`, or a one-file window closing right after this)
             // kills its whole cgroup, and a notification still decoding its
@@ -838,20 +888,19 @@ pub fn cmd_watch(args: &[String]) -> i32 {
             // started. Without it, handle runs here, and a one-file window
             // waits for it before closing. MemoryMax caps what a decode of
             // a crafted photo can take: the unit is killed, not the session.
-            let unit: [&OsStr; 8] = [
+            let mut unit: Vec<&OsStr> = vec![
                 "--user".as_ref(),
                 "--quiet".as_ref(),
                 "--collect".as_ref(),
                 "-p".as_ref(),
                 HANDLE_MEMORY_MAX.as_ref(),
                 self_exe,
-                "handle".as_ref(),
-                path.as_os_str(),
             ];
+            unit.extend(&handle);
             if run_quiet("systemd-run", &unit) == 0 {
                 continue;
             }
-            match Command::new(self_exe).arg("handle").arg(path).spawn() {
+            match Command::new(self_exe).args(&handle).spawn() {
                 Ok(c) => handlers.push(c),
                 Err(e) => errln!("omdrop: {}: {e}", ctx().command_path().display()),
             }
@@ -934,6 +983,27 @@ fn receiver_info(line: &str) -> Option<&str> {
     line[23..].strip_prefix(" INFO root: ")
 }
 
+/// The transfer an upload's first record names, `upload TID: P% of F free
+/// bytes allows B bytes`, which the receiver logs as it begins storing it.
+fn upload_began(line: &str) -> Option<&str> {
+    let (tid, rest) = receiver_info(line)?
+        .strip_prefix("upload ")?
+        .split_once(": ")?;
+    let (percent, rest) = rest.split_once("% of ")?;
+    let (free, allowed) = rest.split_once(" free bytes allows ")?;
+    let allowed = allowed.strip_suffix(" bytes")?;
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    (transfer_id_ok(tid) && number(percent) && number(free) && number(allowed)).then_some(tid)
+}
+
+/// A TransferID as `transfer_label` in the receiver writes it.
+fn transfer_id_ok(tid: &str) -> bool {
+    (1..=64).contains(&tid.len())
+        && tid
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
 /// What one of the receiver's records says it stored:
 /// `upload TID: stored NAME` (the whole remainder is the one name, `, ` and
 /// all, or empty when nothing was stored), `upload TID (K/N): stored NAME`
@@ -953,11 +1023,7 @@ pub fn arrivals(line: &str) -> Option<ArrivalNames> {
                 (tid, k == n)
             }
         };
-        let tid_ok = (1..=64).contains(&tid.len())
-            && tid
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'));
-        return tid_ok.then(|| ArrivalNames::Stored {
+        return transfer_id_ok(tid).then(|| ArrivalNames::Stored {
             tid: tid.to_string(),
             name: name.to_string(),
             last,
@@ -1375,10 +1441,10 @@ mod tests {
         let b = dir.path().join("b.pdf");
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
-        note_arrival(dir.path(), &a, None, 1);
-        note_arrival(dir.path(), &dir.path().join("gone.txt"), None, 2);
-        note_arrival(dir.path(), &b, None, 3);
-        note_arrival(dir.path(), &a, None, 4);
+        note_arrival(dir.path(), &a, None, 1, None);
+        note_arrival(dir.path(), &dir.path().join("gone.txt"), None, 2, None);
+        note_arrival(dir.path(), &b, None, 3, None);
+        note_arrival(dir.path(), &a, None, 4, None);
         let listed: Vec<(String, u64)> = arrivals_in(dir.path(), RECEIVED_LIST)
             .into_iter()
             .map(|x| (x.path, x.time))
@@ -1398,10 +1464,10 @@ mod tests {
         }
         let gone = dir.path().join("gone.pdf");
         for time in 0..4000 {
-            note_arrival(dir.path(), &gone, None, time);
+            note_arrival(dir.path(), &gone, None, time, None);
         }
         for (time, f) in (4000..).zip(&files) {
-            note_arrival(dir.path(), f, None, time);
+            note_arrival(dir.path(), f, None, time, None);
         }
         let log = std::fs::metadata(dir.path().join(RECEIVED_FILE)).unwrap();
         assert!(log.len() > 2 * RECEIVED_TAIL);
@@ -1510,6 +1576,43 @@ mod tests {
             name: name.into(),
             last,
         }
+    }
+
+    #[test]
+    fn upload_starts_are_read_only_from_the_receivers_own_record() {
+        assert_eq!(
+            upload_began(&format!(
+                "{TS} INFO root: upload 1A2B-3c_d.e: 90% of 5000 free bytes allows 4500 bytes"
+            )),
+            Some("1A2B-3c_d.e")
+        );
+        for line in [
+            "upload X: 90% of 5000 free bytes allows 4500 bytes".to_string(),
+            format!("{TS} DEBUG root: upload X: 90% of 5000 free bytes allows 4500 bytes"),
+            format!("{TS} INFO root: upload X Y: 90% of 5000 free bytes allows 4500 bytes"),
+            format!("{TS} INFO root: upload X: 90% of 5000 free bytes allows 4500"),
+            format!("{TS} INFO root: upload X: ninety% of 5000 free bytes allows 4500 bytes"),
+            format!("{TS} INFO root: upload X: stored a.jpg"),
+            format!("{TS} INFO root: GET from Mac upload X: 9% of 5 free bytes allows 4 bytes"),
+        ] {
+            assert_eq!(upload_began(&line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn received_keeps_the_start_time_only_when_one_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.jpg");
+        let b = dir.path().join("b.jpg");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        note_arrival(dir.path(), &a, None, 9, Some(7));
+        note_arrival(dir.path(), &b, None, 10, None);
+        let listed: Vec<(u64, Option<u64>)> = arrivals_in(dir.path(), RECEIVED_LIST)
+            .into_iter()
+            .map(|x| (x.time, x.started))
+            .collect();
+        assert_eq!(listed, vec![(10, None), (9, Some(7))]);
     }
 
     #[test]
