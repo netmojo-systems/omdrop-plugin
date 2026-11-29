@@ -80,10 +80,11 @@ Run `omdrop install-core` first, so that `omdrop install-driver` runs as omdrop-
 Click the icon to open the panel. The header shows the name Apple devices see, with Omdrop's state under it.
 
 - **The switch** turns receiving on and off. Right-clicking the icon does the same.
+- **Received** lists the five newest files received since you logged in. Each shows when its transfer started: the time if it was today, otherwise `yesterday` or `N days ago`. Hover over that to see the full date and time.
 - **Visible for** shows the time left. Open it to set how long you stay visible: one file, a set time, or until you turn it off.
 - **Settings** holds **Name**, the name Apple devices show, and **Save to**, which opens a folder chooser. They default to the hostname and `~/Downloads`.
 
-The panel works from the keyboard too. `j` and `k`, or the arrow keys, move a highlight through the switch, the rows, and what an open row shows; Enter or Space acts on the highlighted item, and `h` and `l` move the **Visible for** slider. With nothing highlighted, Enter turns Omdrop on or off, as `d` does. Escape closes the panel.
+The panel works from the keyboard too. `j` and `k`, or the arrow keys, move a highlight through the switch, the rows, and what an open row shows; Enter or Space acts on the highlighted item, and `h` and `l` move the **Visible for** slider. On a highlighted received file, `l` shows its full date and time and `h` hides it. With nothing highlighted, Enter turns Omdrop on or off, as `d` does. Escape closes the panel.
 
 After a transfer, you can turn receiving off and on again without waiting for the sender's connection to close.
 
