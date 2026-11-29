@@ -173,7 +173,8 @@ impl ClosedSignals {
             early: VecDeque::new(),
         })
     }
-    fn closed(&mut self, id: Option<u32>) -> bool {
+    /// Whether the daemon closed notification `id`; an error once its signals stop.
+    fn closed(&mut self, id: Option<u32>) -> Result<bool, String> {
         // Bound unrelated desktop traffic and retain early signals while the
         // notification helper is still printing its id.
         for _ in 0..64 {
@@ -186,11 +187,11 @@ impl ClosedSignals {
                         self.early.push_back(id);
                     }
                 }
-                Some(None) => return true, // lost daemon: refuse, never accept
+                Some(None) => return Err("the notification daemon's signals stopped".into()),
                 None => break,
             }
         }
-        id.is_some_and(|id| self.early.contains(&id))
+        Ok(id.is_some_and(|id| self.early.contains(&id)))
     }
 }
 
@@ -266,12 +267,20 @@ impl Reply {
         reply.socket.set_nonblocking(true)?;
         Ok(reply)
     }
-    fn answer(&self) -> Option<bool> {
+    /// The button's answer, `None` while there is none yet.
+    fn answer(&self) -> Option<Outcome> {
         let mut bytes = [0u8; 16];
-        match self.socket.recv(&mut bytes) {
-            Ok(n) => Some(&bytes[..n] == b"accept"),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
-            Err(_) => Some(false),
+        loop {
+            return match self.socket.recv(&mut bytes) {
+                Ok(n) => Some(match &bytes[..n] {
+                    b"accept" => Outcome::Accepted,
+                    b"decline" => Outcome::Declined,
+                    _ => Outcome::Failed("malformed answer on the reply socket".into()),
+                }),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => Some(Outcome::Failed(format!("reply socket: {e}"))),
+            };
         }
     }
 }
@@ -309,7 +318,7 @@ fn prompt(
         timeout,
         cancelled,
         directory,
-        &mut |_| false,
+        &mut |_| Ok(false),
     )
 }
 
@@ -319,7 +328,7 @@ fn prompt_watching(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
     directory: &Path,
-    closed: &mut dyn FnMut(Option<u32>) -> bool,
+    closed: &mut dyn FnMut(Option<u32>) -> Result<bool, String>,
 ) -> Outcome {
     if cancelled() {
         return Outcome::SenderGone;
@@ -407,21 +416,21 @@ fn prompt_watching(
             break Outcome::Failed(format!("notification helper output: {e}"));
         }
         if let Some(answer) = reply.as_ref().and_then(Reply::answer) {
-            break if answer {
-                Outcome::Accepted
-            } else {
-                Outcome::Declined
-            };
+            break answer;
         }
         let id = String::from_utf8_lossy(&output)
             .lines()
             .next()
             .and_then(|id| id.parse().ok());
-        if native && closed(id) && closed_deadline.is_none() {
-            // Omarchy also closes the toast when launching an action command.
-            // Give that in-flight one-use reply a short grace period; closing
-            // without a button never becomes an implicit acceptance.
-            closed_deadline = Some(Instant::now() + ACTION_REPLY_GRACE);
+        if native && closed_deadline.is_none() {
+            match closed(id) {
+                // Omarchy also closes the toast when launching an action command.
+                // Give that in-flight one-use reply a short grace period; closing
+                // without a button never becomes an implicit acceptance.
+                Ok(true) => closed_deadline = Some(Instant::now() + ACTION_REPLY_GRACE),
+                Ok(false) => {}
+                Err(why) => break Outcome::Failed(why),
+            }
         }
         if closed_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break Outcome::Dismissed;
@@ -436,7 +445,10 @@ fn prompt_watching(
                 }
                 let text = String::from_utf8_lossy(&output);
                 let mut lines = text.lines();
-                let _ = lines.next();
+                if lines.next().is_none_or(str::is_empty) {
+                    break Outcome::Failed("notification helper printed no notification id".into());
+                }
+                // An id alone, or an empty action, is the notification closing unanswered.
                 break match (lines.next(), lines.next()) {
                     (Some("accept"), None) => Outcome::Accepted,
                     (None | Some(""), None) => Outcome::Dismissed,
@@ -544,13 +556,14 @@ mod tests {
         let backend = Backend::Standard {
             program: path.clone(),
         };
-        for (answer, outcome) in [
-            ("accept", Outcome::Accepted),
-            ("reject", Outcome::Declined),
-            ("default", Outcome::Declined),
-            ("", Outcome::Dismissed),
+        for (output, outcome) in [
+            ("not-an-id\\naccept\\n", Outcome::Accepted),
+            ("not-an-id\\nreject\\n", Outcome::Declined),
+            ("not-an-id\\ndefault\\n", Outcome::Declined),
+            ("not-an-id\\n\\n", Outcome::Dismissed),
+            ("not-an-id\\n", Outcome::Dismissed),
         ] {
-            helper(&path, &format!("printf 'not-an-id\\n{answer}\\n'"));
+            helper(&path, &format!("printf '{output}'"));
             assert_eq!(
                 prompt(
                     &backend,
@@ -573,6 +586,15 @@ mod tests {
             ),
             Outcome::Failed(_)
         ));
+        helper(&path, "true");
+        let outcome = prompt(
+            &backend,
+            "test",
+            Duration::from_secs(1),
+            &|| false,
+            dir.path(),
+        );
+        assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
     }
     #[test]
     fn a_helper_that_cannot_start_is_a_failure_naming_it() {
@@ -632,12 +654,73 @@ mod tests {
                 Duration::from_secs(30),
                 &|| false,
                 &requests,
-                &mut |_| true
+                &mut |_| Ok(true)
             ),
             Outcome::Dismissed
         );
         assert!(before.elapsed() < Duration::from_secs(2));
         assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn losing_the_close_watcher_is_a_failure_not_a_dismissal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        helper(&path, "printf 'not-an-id\\n'");
+        let backend = Backend::Omarchy {
+            program: path,
+            answer_command: PathBuf::from("/installed/omdrop"),
+        };
+        let requests = dir.path().join("requests");
+        let outcome = prompt_watching(
+            &backend,
+            "test",
+            Duration::from_secs(30),
+            &|| false,
+            &requests,
+            &mut |_| Err("signals stopped".into()),
+        );
+        assert_eq!(outcome, Outcome::Failed("signals stopped".into()));
+        assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_malformed_native_answer_is_a_failure_not_a_decline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        helper(&path, "printf 'not-an-id\\n'");
+        let backend = Backend::Omarchy {
+            program: path,
+            answer_command: PathBuf::from("/installed/omdrop"),
+        };
+        let requests = dir.path().join("requests");
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                prompt(
+                    &backend,
+                    "test",
+                    Duration::from_secs(5),
+                    &|| false,
+                    &requests,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let socket = loop {
+                if let Ok(entries) = std::fs::read_dir(&requests)
+                    && let Some(entry) = entries.flatten().next()
+                {
+                    break entry.path();
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            UnixDatagram::unbound()
+                .unwrap()
+                .send_to(b"maybe", &socket)
+                .unwrap();
+            let outcome = request.join().unwrap();
+            assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+        });
     }
 
     #[test]
@@ -658,7 +741,7 @@ mod tests {
                     Duration::from_secs(30),
                     &|| false,
                     &requests,
-                    &mut |_| true,
+                    &mut |_| Ok(true),
                 )
             });
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -739,7 +822,7 @@ mod tests {
             )
             .unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        assert!(!watcher.closed(Some(42)));
+        assert_eq!(watcher.closed(Some(42)), Ok(false));
         daemon
             .emit_signal(
                 None::<&str>,
@@ -750,11 +833,11 @@ mod tests {
             )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        while !watcher.closed(None) && !watcher.early.contains(&42) {
+        while watcher.closed(None) == Ok(false) && !watcher.early.contains(&42) {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(watcher.closed(Some(42)));
+        assert_eq!(watcher.closed(Some(42)), Ok(true));
     }
 
     #[test]
