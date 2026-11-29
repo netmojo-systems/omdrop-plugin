@@ -1,8 +1,10 @@
 //! Bounded desktop consent. Peer text is never evaluated as a command.
+use crate::log::{info, warning};
 use futures_lite::{StreamExt, future};
 use omdrop_proto::{archive::is_unsafe_char, receive_answer};
 use plist::{Dictionary, Value};
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -125,6 +127,30 @@ enum Backend {
 
 const ACTION_REPLY_GRACE: Duration = Duration::from_millis(500);
 
+/// How a receive request ended. Only `Accepted` lets the transfer through.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Accepted,
+    Declined,
+    Dismissed,
+    TimedOut,
+    SenderGone,
+    Failed(String),
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Accepted => f.write_str("accepted"),
+            Outcome::Declined => f.write_str("declined"),
+            Outcome::Dismissed => f.write_str("dismissed without an answer"),
+            Outcome::TimedOut => f.write_str("not answered in time"),
+            Outcome::SenderGone => f.write_str("abandoned: the sender left"),
+            Outcome::Failed(why) => write!(f, "refused: the notification failed: {why}"),
+        }
+    }
+}
+
 /// Subscribe before displaying the toast, so closing it immediately cannot
 /// race subscription setup. Only the notification daemon's signals count.
 struct ClosedSignals {
@@ -169,12 +195,21 @@ impl ClosedSignals {
 }
 
 pub fn request(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> bool {
+    let outcome = ask_desktop(ask, cancelled);
+    match outcome {
+        Outcome::Failed(_) => warning!("receive request {outcome}"),
+        _ => info!("receive request {outcome}"),
+    }
+    outcome == Outcome::Accepted
+}
+
+fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
     let backend = if let Some(program) = which("omarchy-notification-send") {
         let Some(answer_command) = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|p| p.join("omdrop")))
         else {
-            return false;
+            return Outcome::Failed("cannot locate the omdrop command for the buttons".into());
         };
         Backend::Omarchy {
             program,
@@ -186,9 +221,9 @@ pub fn request(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> bool {
         }
     };
     if matches!(backend, Backend::Omarchy { .. }) {
-        let Ok(mut closed) = zbus::blocking::Connection::session().and_then(ClosedSignals::new)
-        else {
-            return false;
+        let mut closed = match zbus::blocking::Connection::session().and_then(ClosedSignals::new) {
+            Ok(closed) => closed,
+            Err(e) => return Outcome::Failed(format!("D-Bus session: {e}")),
         };
         prompt_watching(
             &backend,
@@ -267,7 +302,7 @@ fn prompt(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
     directory: &Path,
-) -> bool {
+) -> Outcome {
     prompt_watching(
         backend,
         description,
@@ -285,15 +320,15 @@ fn prompt_watching(
     cancelled: &dyn Fn() -> bool,
     directory: &Path,
     closed: &mut dyn FnMut(Option<u32>) -> bool,
-) -> bool {
+) -> Outcome {
     if cancelled() {
-        return false;
+        return Outcome::SenderGone;
     }
     let native = matches!(backend, Backend::Omarchy { .. });
     let reply = if native {
         match Reply::new(directory) {
             Ok(reply) => Some(reply),
-            Err(_) => return false,
+            Err(e) => return Outcome::Failed(format!("reply socket: {e}")),
         }
     } else {
         None
@@ -339,13 +374,15 @@ fn prompt_watching(
             command
         }
     };
-    let Ok(mut child) = command
+    let program = PathBuf::from(command.get_program());
+    let mut child = match command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
+    {
+        Ok(child) => child,
+        Err(e) => return Outcome::Failed(format!("{}: {e}", program.display())),
     };
     let stdout = child.stdout.as_ref().unwrap();
     // SAFETY: stdout owns this valid fd. Nonblocking reads bound both native
@@ -356,16 +393,25 @@ fn prompt_watching(
     let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
     let mut closed_deadline = None;
-    let accepted = loop {
-        if !nonblocking
-            || cancelled()
-            || Instant::now() >= deadline
-            || drain(&mut child, &mut output).is_err()
-        {
-            break false;
+    let outcome = loop {
+        if !nonblocking {
+            break Outcome::Failed("cannot read the notification helper without blocking".into());
+        }
+        if cancelled() {
+            break Outcome::SenderGone;
+        }
+        if Instant::now() >= deadline {
+            break Outcome::TimedOut;
+        }
+        if let Err(e) = drain(&mut child, &mut output) {
+            break Outcome::Failed(format!("notification helper output: {e}"));
         }
         if let Some(answer) = reply.as_ref().and_then(Reply::answer) {
-            break answer;
+            break if answer {
+                Outcome::Accepted
+            } else {
+                Outcome::Declined
+            };
         }
         let id = String::from_utf8_lossy(&output)
             .lines()
@@ -378,21 +424,27 @@ fn prompt_watching(
             closed_deadline = Some(Instant::now() + ACTION_REPLY_GRACE);
         }
         if closed_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break false;
+            break Outcome::Dismissed;
         }
         match child.try_wait() {
-            Ok(Some(status)) if !status.success() => break false,
+            Ok(Some(status)) if !status.success() => {
+                break Outcome::Failed(format!("notification helper exited with {status}"));
+            }
             Ok(Some(_)) if !native => {
-                if drain(&mut child, &mut output).is_err() {
-                    break false;
+                if let Err(e) = drain(&mut child, &mut output) {
+                    break Outcome::Failed(format!("notification helper output: {e}"));
                 }
                 let text = String::from_utf8_lossy(&output);
                 let mut lines = text.lines();
                 let _ = lines.next();
-                break lines.next() == Some("accept") && lines.next().is_none();
+                break match (lines.next(), lines.next()) {
+                    (Some("accept"), None) => Outcome::Accepted,
+                    (None | Some(""), None) => Outcome::Dismissed,
+                    _ => Outcome::Declined,
+                };
             }
             Ok(_) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break false,
+            Err(e) => break Outcome::Failed(format!("notification helper: {e}")),
         }
     };
     let _ = child.kill();
@@ -422,7 +474,7 @@ fn prompt_watching(
             .stderr(Stdio::null())
             .status();
     }
-    accepted
+    outcome
 }
 
 #[cfg(test)]
@@ -492,11 +544,11 @@ mod tests {
         let backend = Backend::Standard {
             program: path.clone(),
         };
-        for (answer, accepted) in [
-            ("accept", true),
-            ("reject", false),
-            ("default", false),
-            ("", false),
+        for (answer, outcome) in [
+            ("accept", Outcome::Accepted),
+            ("reject", Outcome::Declined),
+            ("default", Outcome::Declined),
+            ("", Outcome::Dismissed),
         ] {
             helper(&path, &format!("printf 'not-an-id\\n{answer}\\n'"));
             assert_eq!(
@@ -507,17 +559,39 @@ mod tests {
                     &|| false,
                     dir.path()
                 ),
-                accepted
+                outcome
             );
         }
         helper(&path, "printf 'not-an-id\\naccept\\n'; exit 1");
-        assert!(!prompt(
+        assert!(matches!(
+            prompt(
+                &backend,
+                "test",
+                Duration::from_secs(1),
+                &|| false,
+                dir.path()
+            ),
+            Outcome::Failed(_)
+        ));
+    }
+    #[test]
+    fn a_helper_that_cannot_start_is_a_failure_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-notifier");
+        let backend = Backend::Standard {
+            program: missing.clone(),
+        };
+        let outcome = prompt(
             &backend,
             "test",
             Duration::from_secs(1),
             &|| false,
-            dir.path()
-        ));
+            dir.path(),
+        );
+        let Outcome::Failed(why) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(why.contains(missing.to_str().unwrap()), "{why}");
     }
     #[test]
     fn timeout_and_cancellation_kill_and_reap_prompt() {
@@ -525,15 +599,18 @@ mod tests {
         let path = dir.path().join("notify");
         helper(&path, "exec sleep 30");
         let backend = Backend::Standard { program: path };
-        for cancelled in [false, true] {
+        for (cancelled, outcome) in [(false, Outcome::TimedOut), (true, Outcome::SenderGone)] {
             let before = Instant::now();
-            assert!(!prompt(
-                &backend,
-                "test",
-                Duration::from_millis(50),
-                &|| cancelled,
-                dir.path()
-            ));
+            assert_eq!(
+                prompt(
+                    &backend,
+                    "test",
+                    Duration::from_millis(50),
+                    &|| cancelled,
+                    dir.path()
+                ),
+                outcome
+            );
             assert!(before.elapsed() < Duration::from_secs(2));
         }
     }
@@ -548,14 +625,17 @@ mod tests {
         };
         let requests = dir.path().join("requests");
         let before = Instant::now();
-        assert!(!prompt_watching(
-            &backend,
-            "test",
-            Duration::from_secs(30),
-            &|| false,
-            &requests,
-            &mut |_| true
-        ));
+        assert_eq!(
+            prompt_watching(
+                &backend,
+                "test",
+                Duration::from_secs(30),
+                &|| false,
+                &requests,
+                &mut |_| true
+            ),
+            Outcome::Dismissed
+        );
         assert!(before.elapsed() < Duration::from_secs(2));
         assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0);
     }
@@ -599,7 +679,7 @@ mod tests {
             };
             std::thread::sleep(Duration::from_millis(100));
             receive_answer::send(&requests, &token, "accept").unwrap();
-            assert!(request.join().unwrap());
+            assert_eq!(request.join().unwrap(), Outcome::Accepted);
         });
         assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0);
     }
@@ -686,15 +766,16 @@ mod tests {
             answer_command: PathBuf::from("/installed/omdrop"),
         };
         let requests = dir.path().join("requests");
-        for body in ["printf 'not-an-id\\n'", "exit 1"] {
+        for (body, timeout) in [
+            ("printf 'not-an-id\\n'", Duration::from_millis(50)),
+            ("exit 1", Duration::from_secs(5)),
+        ] {
             helper(&path, body);
-            assert!(!prompt(
-                &backend,
-                "test",
-                Duration::from_millis(50),
-                &|| false,
-                &requests
-            ));
+            let outcome = prompt(&backend, "test", timeout, &|| false, &requests);
+            match body {
+                "exit 1" => assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}"),
+                _ => assert_eq!(outcome, Outcome::TimedOut),
+            }
             assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0);
         }
     }
@@ -716,7 +797,10 @@ mod tests {
             answer_command: PathBuf::from("/installed/omdrop"),
         };
         let requests = dir.path().join("requests");
-        for (answer, expected) in [("accept", true), ("decline", false)] {
+        for (answer, expected) in [
+            ("accept", Outcome::Accepted),
+            ("decline", Outcome::Declined),
+        ] {
             std::thread::scope(|scope| {
                 let request = scope.spawn(|| {
                     prompt(

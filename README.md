@@ -82,7 +82,7 @@ Click the icon to open the panel. The header shows the name Apple devices see, w
 - **The switch** turns receiving on and off. Right-clicking the icon does the same.
 - **Received** lists the five newest files received since you logged in. Each shows when its transfer started: the time if it was today, otherwise `yesterday` or `N days ago`. Hover over that to see the full date and time.
 - **Visible for** shows the time left. Open it to set how long you stay visible: one file, a set time, or until you turn it off.
-- **Settings** holds **Name**, the name Apple devices show, and **Save to**, which opens a folder chooser. They default to the hostname and `~/Downloads`.
+- **Settings** holds **Name**, the name Apple devices show, **Save to**, which opens a folder chooser, and **Ask to receive**. They default to the hostname, `~/Downloads`, and off.
 
 The panel works from the keyboard too. `j` and `k`, or the arrow keys, move a highlight through the switch, the rows, and what an open row shows; Enter or Space acts on the highlighted item, and `h` and `l` move the **Visible for** slider. On a highlighted received file, `l` shows its full date and time and `h` hides it. With nothing highlighted, Enter turns Omdrop on or off, as `d` does. Escape closes the panel.
 
@@ -94,28 +94,18 @@ Received files are saved, copied to the clipboard, and announced in a notificati
 
 A shared link arrives as a `.url` or `.webloc` file. Clicking its notification, or double-clicking it in Files, opens it in your browser. Only `http` and `https` links open; a link to anything else, such as `file://` or `smb://`, is refused with a notification, because it was chosen by whoever sent it.
 
-### Confirm incoming transfers (omdrop-core)
+### Ask before receiving (omdrop-core)
 
-With omdrop-core 0.1.18 or newer, choose **Ask First** or **Auto-Accept** in the panel, or run:
+Turn on **Ask to receive** in **Settings**, or run `omdrop receive-mode ask`. Each transfer then shows a notification with **Accept** and **Decline**, and nothing is saved until you accept. `omdrop receive-mode auto` turns it off again, and `omdrop receive-mode` shows which is in use. Off is the default: transfers are accepted without asking.
 
-```sh
-omdrop receive-mode ask
-omdrop receive-mode auto
-```
+- **Declining is the default.** Decline, closing the notification, clicking its body, not answering within 30 seconds, and a notification that can't be shown all refuse the transfer. The receiver's log says which: `journalctl --user -u airdrop-receiver`.
+- **The notification shows what the sender claims.** The device name, file names, count, and size come from the sending device and aren't checked against what it uploads. A link transfer shows the links' hosts.
+- **One question at a time.** While a notification is waiting, other senders are refused. If the sender cancels, the notification closes.
+- **Contacts Only still applies first.** A sender it refuses is never asked about.
+- **The change applies at once,** including to a transfer accepted automatically just before you turned it on.
+- Transfers that mix files and links are refused while it's on.
 
-Auto-Accept preserves the existing default. Ask First displays a desktop notification with **Accept** and **Decline** before saving files or links. Dismissing the notification, not answering within 30 seconds, or a notification failure declines the request. Only an accepted Ask on the same TLS connection authorises its subsequent file upload; direct uploads are refused in Ask First mode. Contacts Only checks still apply before the prompt.
-
-On Omarchy, Ask First uses `omarchy-notification-send` and its native action buttons, which remain visible under Do Not Disturb.
-
-Closing an Omarchy notification without choosing a button declines the transfer immediately, allowing a short 500 ms grace period for an action command already launched by a button. Each button replies to a fresh private, one-use socket under `$XDG_RUNTIME_DIR/omdrop/receive-requests`; stale buttons cannot approve a later transfer.
-
-Other desktops use `notify-send` from `libnotify` and need a notification daemon supporting actions.
-
-The choice is saved and applies immediately: switching from Auto-Accept to Ask First also rejects uploads for an earlier automatically accepted Ask on the same connection. Concurrent requests are declined while a prompt is pending.
-
-The one prompting connection is protected from idle-connection eviction. Cancelling the sending connection closes its prompt and releases the slot early.
-
-Ask First refuses mixed file-and-link requests; link prompts show destination hosts, and file prompts show item counts and the reported total size (or size unknown). The Python fallback does not support this setting and does not show the panel control.
+On Omarchy the notification shows under Do Not Disturb. Other desktops need `notify-send` from `libnotify` and a notification daemon with action buttons. The Python version doesn't support this setting, and the panel doesn't show it there.
 
 ## Send files
 
