@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+[ "$#" -eq 1 ] || exit 2
+case "$1" in
+    stopped|expired|start-failed|radio-lost) ;;
+    *) exit 2 ;;
+esac
+exec systemctl stop omdrop-kait2en-radio.service
