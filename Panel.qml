@@ -114,6 +114,8 @@ Panel {
   property real shownSince: -1
   property bool receivedOpen: false
   property bool receivedAgain: false
+  property real clockNow: Date.now()
+  property string revealedArrival: ""
   readonly property real latestArrival: received.reduce(function(latest, a) { return Math.max(latest, a.time) }, 0)
   readonly property bool unseen: seenUntil >= 0 && latestArrival > seenUntil
   readonly property int newCount: shownSince < 0 ? 0 : received.filter(function(a) { return a.time > shownSince }).length
@@ -129,6 +131,25 @@ Panel {
 
   function thumbnailOf(arrival) {
     return arrival.preview ? fileUrl(arrival.preview) : ""
+  }
+
+  function arrivalStart(arrival) {
+    return arrival.started || arrival.time
+  }
+
+  function arrivalWhen(ms) {
+    var then = new Date(ms)
+    var now = new Date(clockNow)
+    // Local midnights, rounded: a DST day is 23 or 25 hours, and 23:59 is "yesterday" at 00:01.
+    var days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate())
+        - new Date(then.getFullYear(), then.getMonth(), then.getDate())) / 86400000)
+    if (days < 1) return Qt.formatTime(then, "HH:mm")
+    return days === 1 ? "yesterday" : days + " days ago"
+  }
+
+  function arrivalStamp(arrival) {
+    return (arrival.started ? "Started " : "Received ")
+        + Qt.formatDateTime(new Date(arrivalStart(arrival)), "ddd yyyy-MM-dd HH:mm:ss")
   }
 
   function openReceived(path) {
@@ -156,6 +177,14 @@ Panel {
   }
 
   Process { id: openReceivedProc }
+
+  Timer {
+    interval: 60000
+    repeat: true
+    running: root.opened && root.receivedOpen
+    triggeredOnStart: true
+    onTriggered: root.clockNow = Date.now()
+  }
 
   Component.onCompleted: {
     seenUntil = EveryBar.join(root)
@@ -201,6 +230,8 @@ Panel {
     while (target !== "" && cursorTargets.indexOf(target) < 0) target = rowHolding(target)
     cursorTarget = target
   }
+
+  onCursorTargetChanged: if (cursorTarget !== revealedArrival) revealedArrival = ""
 
   function hoverCursor(key, inside) {
     if (keyCatcher.blocked) return
@@ -1455,6 +1486,7 @@ Panel {
       onMoveRequested: function(dx, dy) {
         if (dy !== 0) root.moveCursor(dy)
         else if (root.cursorTarget === "slider") root.stepWindow(dx)
+        else if (root.cursorTarget.indexOf("received:") === 0) root.revealedArrival = dx > 0 ? root.cursorTarget : ""
       }
       onTextKey: function(t) {
         if (t === "d" || t === "D") root.toggleOmdrop()
@@ -1720,13 +1752,22 @@ Panel {
                   anchors.right: parent.right
                   anchors.rightMargin: root.rowInset
                   anchors.verticalCenter: parent.verticalCenter
-                  text: Qt.formatTime(new Date(arrivalRow.modelData.time), "HH:mm")
+                  text: root.arrivalWhen(root.arrivalStart(arrivalRow.modelData))
                   color: root.note
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
+
+                  PanelToolTip {
+                    readonly property bool revealed: arrivalRow.hasCursor && root.revealedArrival === arrivalRow.key
+                    visible: revealed || (arrivalMouse.containsMouse && arrivalMouse.mouseX >= arrivalTime.x)
+                    delay: revealed ? 0 : 400
+                    text: root.arrivalStamp(arrivalRow.modelData)
+                    fontFamily: root.fontFamily
+                  }
                 }
 
                 MouseArea {
+                  id: arrivalMouse
                   anchors.fill: parent
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor

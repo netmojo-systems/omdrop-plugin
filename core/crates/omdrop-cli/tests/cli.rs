@@ -728,6 +728,77 @@ fn a_name_holding_a_comma_announces_that_file_and_nothing_else() {
     assert_eq!(ev.lines().filter(|l| l.contains(" handle ")).count(), 1);
 }
 
+fn unix_millis() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    u64::try_from(now.as_millis()).unwrap()
+}
+
+/// A file's start time is when the receiver began its upload, not when it was
+/// stored, and a file whose start the watcher never saw gets none.
+#[test]
+fn a_file_is_handled_with_the_time_its_upload_began() {
+    let f = Fixture::new();
+    let photo = arrival(&f, "photo.jpg");
+    let other = arrival(&f, "other.jpg");
+    let journal = [
+        format!("{TS}upload T-1: 50% of 4000 free bytes allows 2000 bytes"),
+        format!("{TS}upload T-1: stored photo.jpg"),
+        format!("{TS}upload T-2: stored other.jpg"),
+    ]
+    .join("\n");
+    let before = unix_millis();
+    let (out, ev) = f.run(&["watch", "--window", "10m"], &[("JOURNAL", &journal)]);
+    let after = unix_millis();
+    assert!(out.status.success());
+    let handle = format!("{} handle ", f.omdrop.display());
+    let started = ev
+        .lines()
+        .find_map(|l| {
+            l.split_once(&handle)?
+                .1
+                .strip_prefix("--started ")?
+                .strip_suffix(&format!(" {}", photo.display()))
+        })
+        .unwrap_or_else(|| panic!("photo.jpg not handled with a start time:\n{ev}"));
+    let started: u64 = started.parse().unwrap();
+    assert!(
+        (before..=after).contains(&started),
+        "{started} not in {before}..={after}"
+    );
+    assert!(
+        ev.lines()
+            .any(|l| l.ends_with(&format!("{handle}{}", other.display()))),
+        "{ev}"
+    );
+}
+
+#[test]
+fn received_reports_the_start_time_handle_was_given() {
+    let f = Fixture::new();
+    let photo = arrival(&f, "photo.jpg");
+    let (out, _) = f.run(
+        &[
+            "handle",
+            "--started",
+            "1700000000123",
+            photo.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (out, _) = f.run(&["received", "--json"], &[]);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed[0]["path"], photo.to_str().unwrap());
+    assert_eq!(listed[0]["started"], 1_700_000_000_123_u64);
+    assert!(listed[0]["time"].as_u64().unwrap() > 1_700_000_000_123);
+}
+
 #[test]
 fn a_one_file_window_closes_in_a_unit_of_its_own() {
     let f = Fixture::new();
