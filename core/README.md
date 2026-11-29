@@ -2,7 +2,7 @@
 
 The radio-independent half of Omdrop, AirDrop for Omarchy, in Rust: the `omdrop` command, the AirDrop receiver and sender, identity, the advertisers, and the one root entry point. It lives in `core/` of the [omdrop-plugin](https://github.com/netmojo-systems/omdrop-plugin) repository, beside the panel that uses it. A radio backend supplies the hooks that bring up `awdl0`; see [the backend contract](docs/backend-contract.md).
 
-**Status:** the default wherever the radio backend supports it: today omdrop-awdl, with omdrop-owl to follow once it ships these hooks (#73). On other backends the plugin runs its bash and Python programs. `omdrop install-core`, which `omdrop setup` and `omdrop doctor` offer with a supported backend, installs the `omdrop-core` package: from the package repositories when they carry the plugin's version, and otherwise built from this directory with makepkg. It never runs from the plugin's clone, because the root helper must sit at a fixed root-owned path.
+**Status:** the default wherever the radio backend supports it: today omdrop-awdl, and omdrop-owl from 0.4.0, which ships these hooks; the plugin offers core with both (#73). On other backends the plugin runs its bash and Python programs. `omdrop install-core`, which `omdrop setup` and `omdrop doctor` offer with a supported backend, installs the `omdrop-core` package: from the package repositories when they carry the plugin's version, and otherwise built from this directory with makepkg. It never runs from the plugin's clone, because the root helper must sit at a fixed root-owned path.
 
 The package installs every program in `/usr/lib/omdrop-core/`, `omdrop` included, and nothing on `PATH`. The plugin's `omdrop` is the one command people and the panel run: when `/usr/lib/omdrop-core/omdrop` is installed and reports at least the plugin's `CORE_MIN`, the plugin's `bin/omdrop` hands every command to it. Below `CORE_MIN`, or when its version can't be read, the bash and Python programs run, and `omdrop doctor` says how to update core. `OMDROP_IMPLEMENTATION=python` keeps the bash and Python programs; `rust` requires a core at least `CORE_MIN`. Core's `omdrop` moves to `/usr/bin/omdrop` only once omdrop-owl runs on core and cores older than this hand-off are gone. The plugin reads core's version from the `omdrop-core <version>` line `omdrop version` prints, which is the workspace version in `Cargo.toml`, so keep that line's format. Each program is a drop-in for the one it replaces, with the same arguments, output, files and exit codes, so the old programs remain a fallback.
 
@@ -25,8 +25,8 @@ Proven live against a Mac and an iPhone (October 2026):
 
 Libraries:
 
-- `omdrop-identity`: the [identity contract](https://github.com/netmojo-systems/omdrop-awdl/blob/main/docs/identity-contract.md), the kernel-keyring cache, the disk and self-signed identities, and the 1Password lifecycle. Passes the shared `identity-vectors.json`.
-- `omdrop-proto`: TLS, DVZip and cpio, HTTP framing, bounded plist parsing, the Contacts Only policy, and debug dumps.
+- `omdrop-identity`: the [identity contract](https://github.com/netmojo-systems/omdrop-awdl/blob/main/docs/identity-contract.md), the kernel-keyring cache, the disk and self-signed identities, the 1Password lifecycle, and bounded plist parsing (`safeplist`) for every crate that reads a plist it did not write. Passes the shared `identity-vectors.json`.
+- `omdrop-proto`: TLS, DVZip and cpio, HTTP framing, the Contacts Only policy, and debug dumps.
 
 What changes for users, compared with the Python and bash programs:
 
@@ -89,7 +89,7 @@ OMDROP_INTEROP_RS_SERVE=target/debug/omdrop-receiver \
 
 `crates/omdrop-radio/tests/python/` runs omdrop-awdl's privileged-input and supervisor tests against `omdrop-radio` and a mock backend.
 
-Fuzzing: `fuzz/` has cargo-fuzz targets for the archive decoder, extraction, the plist parser and HTTP request parsing. They need a nightly toolchain:
+Fuzzing: `fuzz/` has cargo-fuzz targets for the archive decoder, extraction, the plist parser and HTTP request parsing. The corpus and crash inputs stay local, out of the repository, because the marketplace's security scan cannot process them. The targets need a nightly toolchain:
 
 ```bash
 cd fuzz && cargo +nightly fuzz run cpio_extract -- -max_total_time=300

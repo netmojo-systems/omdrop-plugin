@@ -22,8 +22,9 @@ executable per hook in the fixed, root-owned directory
 
 Backends conflict with each other at the package level, so only one is ever
 installed. Hooks can be written in any language. Today's backends are
-omdrop-awdl (Broadcom firmware AWDL on Apple Silicon Macs) and omdrop-owl
-(userspace AWDL through OWL on other Wi-Fi cards).
+omdrop-awdl (Broadcom firmware AWDL on Apple Silicon Macs) and omdrop-owl,
+from Owly (userspace AWDL through Owly's radio service, `owlyd`, on other Wi-Fi
+cards; its hooks are D-Bus clients of `owlyd`).
 
 ## Summary
 
@@ -112,15 +113,16 @@ group and its leader's start time in `hook.pgid`. If the supervisor is
 killed outright, `stop` (or the next `start`) kills that group, after
 checking that its leader is still the recorded process.
 
-A hook may leave a long-lived process running (omdrop-owl's `up` starts the
-OWL daemon). That process must start its own session (`setsid`), so the group
-kill on a later timeout does not reach it, and it must not keep the hook's
-stdout or stderr open. Core stops reading a hook's output 1 s after the hook
-exits, whether or not the pipes have closed. `down` must stop any such
-process.
+A hook may leave a long-lived process running (omdrop-owl before 0.4.0 started
+the OWL daemon in `up`). That process must start its own session (`setsid`),
+so the group kill on a later timeout does not reach it, and it must not keep
+the hook's stdout or stderr open. Core stops reading a hook's output 1 s after
+the hook exits, whether or not the pipes have closed. `down` must stop any
+such process.
 
-`start` as a whole returns within **720 s**, its bound for callers: the
-window lock (10 s) and a wait for a closing window (90 s), then `probe`,
+`start` as a whole returns within **900 s**, its bound for callers: a wait
+for the driver's boot-time warm-up (180 s, only while it runs),
+the window lock (10 s) and a wait for a closing window (90 s), then `probe`,
 `up` and `identity` at their timeouts plus the kill grace above (8 s each),
 and on a failure `down`. A caller must wait at least that long (`omdrop`
 does), or it gives up on a start that was going to work. omdrop-radio's
@@ -183,6 +185,7 @@ plugin's `omdrop doctor` (omdrop-plugin PR #25, `docs/radio-backend.md`).
 |`contract`|string|The omdrop-awdl helper contract version the backend follows, compared by the plugin with `vercmp` (PR #25).|
 |`hooks`|integer, required|This contract's version. Core runs only a backend that says `1`.|
 |`hardware`|boolean, required|`false` when this machine has no radio the backend can drive.|
+|`module`|string, optional|omdrop-awdl only: `kernel` when the running kernel's own driver supplies AWDL (its DKMS build stands aside, so the package brings only userspace), `dkms` when AWDL needs the package's build, `unknown` when that cannot be read. Absent from omdrop-awdl before it was added, and treated as `unknown`.|
 |`missing`|array of `{"id","say"}`|Blockers, most fundamental first. `say` is one sentence for the person at the laptop. `driver`, `library` and `service` are reserved for the plugin.|
 
 Core relays the hook's JSON verbatim (after it parses as an object with a
@@ -194,7 +197,9 @@ the first `missing` sentence, or with a generic one.
 `omdrop doctor` and `omdrop install-driver` treat backend `awdl` as the
 Broadcom driver package that `install-driver` builds and updates. They add
 their own `driver` item when that package is older than the plugin's pin
-(`docs/radio-backend.md` in the plugin, "omdrop-awdl's hooks").
+(`docs/radio-backend.md` in the plugin, "omdrop-awdl's hooks"). With
+`module` `kernel`, that item and `install-driver` describe the update as
+AirDrop's helpers rather than the Wi-Fi driver, as no driver is built.
 
 ### `up`
 
@@ -335,6 +340,7 @@ process (through `pids`) or write a file anywhere (through a symlink).
 |`supervisor.token`, `start.lock`, `window.lock`, `pids.dying.*`, `hook.pgid`|core|Supervisor lifecycle. The token is mode 0600.|
 |`announce`|core|`up`'s announce settings, validated.|
 |`mdns.log`, `ble.log`, `peers.log`|core|Children's output.|
+|`warmup.lock`|backend|Held by the driver's boot-time warm-up while it runs. Core only takes it shared, for an instant, to look.|
 |`peerop.degraded`|backend|Present while registering a peer with the radio fails. `status` then reports `peer_op` `degraded`, and reason `peer_op_failed` instead of `ok`.|
 |anything else|backend|Backend state, for example omdrop-awdl's `election.*`, `*.bin`, `diag.*`, `read.*`, `advertisers.*`. Core never reads these files.|
 
@@ -361,7 +367,15 @@ tested once, in Rust, for every backend:
   `supervisor.token` (0600). Core passes the token in the child's
   environment, which pkexec strips from a direct call.
 - One start at a time (`flock` on `start.lock`, else exit 5). A second
-  `start` during a live window moves its deadline (exit 5).
+  `start` during a live window moves its deadline (exit 5). The exception is
+  the driver's boot-time warm-up. It holds `warmup.lock` whenever it holds
+  `start.lock`, taking it first and letting go of it last. A start that finds
+  `start.lock` held opens `warmup.lock`, creating it if absent, and tries it
+  shared without waiting. Busy: it closes it, waits up to 180 s for
+  `start.lock`, and exits 3 if it never comes free. Free: it keeps it while it
+  tries `start.lock` once more, so no warm-up can take both in between, then
+  lets go; a holder then is another start (exit 5). A failure to open or lock
+  either file exits 3.
 - The supervisor decides to end its window (expiry, `stop`, the radio lost)
   under `flock` on `window.lock`, and removes `until` before anything else;
   on expiry it re-reads `until` under the lock, so a deadline a second

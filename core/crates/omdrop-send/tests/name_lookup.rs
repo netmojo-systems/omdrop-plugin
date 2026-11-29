@@ -260,24 +260,39 @@ fn send_env() -> Fake {
 }
 
 #[test]
-fn the_wake_is_up_while_waiting_and_down_before_the_transfer() {
+fn the_wake_is_up_before_the_first_knock_and_through_the_transfer() {
     let env = send_env();
     let rc = run_send(&env, &["--wait", "20"], &[false, false, true]);
     assert_eq!(rc, 0);
     let ev = env.events();
-    assert_eq!(ev[1], Event::WakeUp(20.0));
-    let up = ev.iter().position(|e| *e == Event::WakeUp(20.0)).unwrap();
-    let second_knock = ev
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| matches!(e, Event::Knock(_)))
-        .nth(1)
-        .unwrap()
-        .0;
-    assert!(up < second_knock);
-    let down = ev.iter().position(|e| *e == Event::WakeDown).unwrap();
+    assert_eq!(ev[0], Event::WakeUp(320.0), "{ev:?}");
     let send = ev.iter().position(|e| *e == Event::Send).unwrap();
-    assert!(down < send);
+    let down = ev.iter().position(|e| *e == Event::WakeDown).unwrap();
+    assert!(
+        send < down,
+        "the wake came down before the transfer: {ev:?}"
+    );
+    assert_eq!(
+        ev.iter().filter(|e| matches!(e, Event::WakeUp(_))).count(),
+        1,
+        "{ev:?}"
+    );
+}
+
+#[test]
+fn a_peer_already_listening_still_gets_a_wake_held_through_the_transfer() {
+    let env = send_env();
+    let rc = run_send(&env, &["--wait", "20"], &[true]);
+    assert_eq!(rc, 0);
+    assert_eq!(
+        env.events(),
+        [
+            Event::WakeUp(320.0),
+            Event::Knock(true),
+            Event::Send,
+            Event::WakeDown
+        ]
+    );
 }
 
 #[test]
@@ -292,11 +307,17 @@ fn a_peer_that_never_opens_still_stops_the_wake() {
 }
 
 #[test]
-fn no_wake_is_raised_with_no_wake_or_a_listening_peer() {
+fn no_wake_is_raised_with_no_wake_or_print() {
     let env = send_env();
     run_send(&env, &["--wait", "20", "--no-wake"], &[false, true]);
-    run_send(&env, &["--wait", "20"], &[true]);
     assert!(!env.events().iter().any(|e| matches!(e, Event::WakeUp(_))));
+    let env = send_env();
+    assert_eq!(run_send(&env, &["--wait", "20", "--print"], &[]), 0);
+    assert!(
+        env.events().is_empty(),
+        "--print touched the radio: {:?}",
+        env.events()
+    );
 }
 
 // Beyond the Python file: the listing formats omdrop and the panel parse.
@@ -364,6 +385,52 @@ fn listing_rows_and_placeholders() {
         out,
         "airdrop-send --direct [fe80::e09d:3ff:fe6c:5823%awdl0]:8770 --op-timeout 60.0 --name Study Mac -- -odd.txt\n"
     );
+}
+
+/// A name is whatever the device in range chose. It must not add a row,
+/// reach the terminal as a control sequence, or grow a row without bound.
+#[test]
+fn hostile_peer_names_stay_on_their_own_row() {
+    let mut env = Fake::new();
+    let macs = [
+        "e2:9d:03:6c:58:23",
+        "fe:63:e6:68:9f:12",
+        "16:2f:da:27:3d:76",
+        "0a:1b:2c:3d:4e:5f",
+    ];
+    env.peers = macs.iter().map(|m| (m.to_string(), Some(-50))).collect();
+    let forged = "Evil\n16:2f:da:27:3d:76    -3 dBm  [fe80::1%awdl0]:8770  Boss's iPhone";
+    let escapes = "\u{1b}]0;pwned\u{7}\u{1b}[2J\u{9b}31mRed\u{202e}gnp.exe\u{200b}\u{2066}";
+    let huge = "x".repeat(1 << 20);
+    env.answers = answers(&[
+        (macs[0], Some(forged)),
+        (macs[1], Some(escapes)),
+        (macs[2], Some(huge.as_str())),
+        (macs[3], Some(" \u{1b}\u{7}\u{feff}\r\n ")),
+    ]);
+    for argv in [
+        &["--list", "--names", "--no-wake"][..],
+        &["--list", "--names", "--stream", "--no-wake"][..],
+    ] {
+        let mut out = Vec::new();
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        assert_eq!(main(&env, &argv, &mut out, &mut std::io::sink()), 0);
+        let out = String::from_utf8(out).unwrap();
+        let rows: Vec<&str> = out.lines().collect();
+        assert_eq!(rows.len(), 4, "{out:?}");
+        let name_of = |mac: &str| -> &str {
+            let row = rows.iter().find(|r| r.starts_with(mac)).unwrap();
+            row.split_once(":8770  ").unwrap().1
+        };
+        assert_eq!(
+            name_of(macs[0]),
+            "Evil16:2f:da:27:3d:76    -3 dBm  [fe80::1%awdl0]:8770  Boss's iPhone"
+        );
+        assert_eq!(name_of(macs[1]), "]0;pwned[2J31mRedgnp.exe");
+        assert_eq!(name_of(macs[2]), "x".repeat(255));
+        assert_eq!(name_of(macs[3]), "(anonymous)");
+        assert!(!out.chars().any(|c| c != '\n' && c.is_control()), "{out:?}");
+    }
 }
 
 #[test]

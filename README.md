@@ -9,7 +9,8 @@ AirDrop for [Omarchy](https://omarchy.org), on Macs and PCs. Send and receive fi
 Omdrop needs a radio backend: the package that gives this computer an `awdl0` interface for AWDL, the Wi-Fi link AirDrop runs on. Install one of these:
 
 - **Apple Silicon Macs with Broadcom Wi-Fi (M1 and M2)**: [omdrop-awdl](https://github.com/netmojo-systems/omdrop-awdl), a `brcmfmac` driver that uses the AWDL built into the Wi-Fi firmware. The plugin installs it on first use. See its [Hardware Compatibility](https://github.com/netmojo-systems/omdrop-awdl/blob/main/README.md#hardware-compatibility).
-- **PCs with other Wi-Fi cards**: [omdrop-owl](https://github.com/t4t5/omdrop-owl), which runs AWDL in software through [OWL](https://github.com/seemoo-lab/owl). Install it before the plugin. Its [Supported hardware](https://github.com/t4t5/omdrop-owl#supported-hardware) table lists the cards that work; on some, Wi-Fi is off while Omdrop is visible.
+- **Intel MacBooks with Broadcom BCM4360 Wi-Fi (2013–2017)**: [omdrop-bcm4360](https://github.com/bydash-xyz/omdrop-bcm4360), which runs AWDL in software over Broadcom's `wl` driver. Install it before the plugin. Your Wi-Fi network needs an access point on 5 GHz channel 149, and Wi-Fi moves to it while Omdrop is visible.
+- **PCs with other Wi-Fi cards**: omdrop-owl, from [Owly](https://github.com/t4t5/owly), which runs AWDL in software through Owly's radio service, `owlyd`. Install it before the plugin. Owly's [Supported hardware](https://github.com/t4t5/owly#supported-hardware) table lists the cards that work; on some, Wi-Fi is off while Omdrop is visible.
 
 The two packages conflict, so a computer has one or the other. [docs/radio-backend.md](docs/radio-backend.md) describes what a backend provides.
 
@@ -41,11 +42,11 @@ omarchy pkg add omdrop      # plain Arch: sudo pacman -S omdrop
 /usr/bin/omdrop setup       # once per user: adds the widget to the bar
 ```
 
-The package puts the plugin in `/usr/share/omdrop`, and `setup` links it into `~/.config/omarchy/plugins`. Run it as `/usr/bin/omdrop` the first time: if you installed Omdrop before with `omarchy plugin add`, a plain `omdrop` may still run that copy, from `~/.local/bin`. `setup` asks before replacing that copy, and moves it aside to a hidden `.netmojo.omdrop.replaced-<date>` directory beside it rather than deleting it. Afterwards `omdrop` runs the package. The radio still comes from its own package: `brcmfmac-awdl-dkms` on a Mac, `omdrop-owl` on other Wi-Fi cards.
+The package puts the plugin in `/usr/share/omdrop`, and `setup` links it into `~/.config/omarchy/plugins`. Run it as `/usr/bin/omdrop` the first time: if you installed Omdrop before with `omarchy plugin add`, a plain `omdrop` may still run that copy, from `~/.local/bin`. `setup` asks before replacing that copy, and moves it to the trash rather than deleting it, so you can restore it from Files. Without `gio`, or if the trash refuses it, it goes to a hidden `.netmojo.omdrop.replaced-<date>` directory beside it instead, and `setup` says where. Afterwards `omdrop` runs the package. The radio still comes from its own package: `brcmfmac-awdl-dkms` on an Apple Silicon Mac, `omdrop-bcm4360` on an Intel MacBook, `omdrop-owl` on other Wi-Fi cards.
 
 ### omdrop-core
 
-Omdrop runs as omdrop-core, its Rust version, wherever the radio backend supports it, and as its bash and Python programs on other backends. Today omdrop-core supports omdrop-awdl; omdrop-owl follows once it ships omdrop-core's hooks ([#73](https://github.com/netmojo-systems/omdrop-plugin/issues/73)).
+Omdrop runs as omdrop-core, its Rust version, wherever the radio backend supports it, and as its bash and Python programs on other backends. Today omdrop-core supports omdrop-awdl, omdrop-bcm4360, and omdrop-owl from 0.4.0, which ships omdrop-core's hooks. `setup` and `doctor` offer omdrop-core with omdrop-awdl and omdrop-owl ([#73](https://github.com/netmojo-systems/omdrop-plugin/issues/73)); with an omdrop-owl older than 0.4.0, update it first.
 
 With a supported backend, `omdrop setup` and `omdrop doctor` offer omdrop-core. Install it with Omdrop off:
 
@@ -76,14 +77,17 @@ Run `omdrop install-core` first, so that `omdrop install-driver` runs as omdrop-
 
 ## Receive files
 
-Click the icon to open the panel:
+Click the icon to open the panel. The header shows the name Apple devices see, with Omdrop's state under it.
 
 - **The switch** turns receiving on and off. Right-clicking the icon does the same.
-- **Stay visible for** sets how long you stay visible: one file, a set time, or until you turn it off.
-- **They see you as** sets the name Apple devices show. It defaults to the hostname.
-- **Save files to** opens a folder chooser. It defaults to `~/Downloads`.
+- **Visible for** shows the time left. Open it to set how long you stay visible: one file, a set time, or until you turn it off.
+- **Settings** holds **Name**, the name Apple devices show, and **Save to**, which opens a folder chooser. They default to the hostname and `~/Downloads`.
+
+The panel works from the keyboard too. `j` and `k`, or the arrow keys, move a highlight through the switch, the rows, and what an open row shows; Enter or Space acts on the highlighted item, and `h` and `l` move the **Visible for** slider. With nothing highlighted, Enter turns Omdrop on or off, as `d` does. Escape closes the panel.
 
 After a transfer, you can turn receiving off and on again without waiting for the sender's connection to close.
+
+If the computer sleeps while Omdrop is on, omdrop-core brings the window back when it wakes; the Python version leaves it for you to turn off and on again. On a Mac the radio takes from about 20 seconds to 2 minutes to return, and the panel shows **Waking the radio** until it does. A timed window doesn't count the time asleep. A window that can't come back turns off, and so does one whose 1Password identity expired during the sleep.
 
 Received files are saved, copied to the clipboard, and announced in a notification. Clicking the notification opens the file.
 
@@ -91,10 +95,10 @@ A shared link arrives as a `.url` or `.webloc` file. Clicking its notification, 
 
 ## Send files
 
-Expand **Send to peers**, or press `n` in the panel. If Omdrop is off, this turns it on, because the receive window is what hears nearby devices.
+Open **Send a file**, or press `n` in the panel. If Omdrop is off, this turns it on, because the receive window is what hears nearby devices.
 
 - A radar shows each nearby device as a dot. Brighter and nearer the centre means a stronger signal, not a direction or distance.
-- Devices that answer with a name are listed under the heading.
+- Devices that answer with a name are listed above the radar.
 - Click a name or any dot, then choose one or more files. They go as one transfer, so the recipient accepts once. The chooser opens in the folder you last sent from. The row shows progress, and an **×** cancels the send.
 - Named devices ping as the sweep passes them. The speaker in the radar's corner mutes the sound, and Omdrop remembers the setting.
 
@@ -127,11 +131,21 @@ omdrop send --verbose ~/photo.jpg # protocol log, for bug reports
 
 `omdrop send` accepts `http` and `https` links, including several links in one transfer. A `.webloc` or `.url` file containing a web link is sent as that link so the recipient can open it in a browser, rather than as a downloaded shortcut. Other shortcut files remain files. Send links and files separately. omdrop-core's own sender sends links. Without omdrop-core, the radio backend's sender sends them; if it lacks link support, update the radio backend: `omdrop install-driver` on a Mac, or the backend's own package on a PC.
 
-For a named recipient, `omdrop send` searches for up to two minutes and reports devices as they answer. If Omdrop is off, it turns Omdrop on for the usual 10-minute window first; a send without a name needs Omdrop on already. Names match without regard to case; an exact name takes priority over a substring match. If several devices match, including duplicate exact names, choose one with `--to ADDRESS`. An unfinished lookup sends nothing, even if a matching name has already answered.
+For a named recipient, `omdrop send` searches for up to two minutes and reports devices as they answer. If Omdrop is off, it turns Omdrop on for the usual 10-minute window first; a send without a name needs Omdrop on already. Names match without regard to case.
+
+With omdrop-core, when the sender is omdrop-core's own or omdrop-awdl 0.10.1 or newer, the first device whose whole name matches is chosen as soon as it answers. omdrop-core then stops the rest of the lookup and sends to that device, so a slower device with the same name is not considered. Those senders keep every device on one line of its own, so a name can't forge another device's row.
+
+A name that matches only part of a device's name, any other sender, and the bash and Python programs still wait for the whole lookup: an exact name takes priority over a substring match, and if several devices match, including duplicate exact names, choose one with `--to ADDRESS`. An unfinished lookup sends nothing, even if a matching name has already answered.
+
+While a file transfer uploads, omdrop-core's `omdrop send` writes its progress to stderr as `\r<sent> / <total> bytes` steps, at most every 100 ms and once at the end. `<total>` is the size of the files being sent. Programs such as file managers can read the steps to show a progress bar; it's the same format as owly's `owly send`. Link sends have no upload, so they print no progress, and neither does a radio backend's own sender, used when omdrop-core isn't installed.
 
 `OMDROP_NAME_WAIT` sets the discovery timeout in decimal seconds (1–2147483647, default 120). Leading zeros are allowed; invalid values use the default. omdrop-core waits exactly that long; the bash and Python programs count whole seconds of the clock, so their wait is between one second less and the full value. Stopping lookup processes can take up to two additional seconds, including when a helper stops producing output but remains alive. Cancellation stops the lookup and its probes. `--wait` controls the separate receiver-wake wait after discovery, not the name search.
 
+`OMDROP_UPLOAD_RTO_CAP=1` caps how long omdrop-core's sender waits between resends during a file upload, at 1.3 s, and gives up after 120 s with no acknowledgement. Without it, Linux backs off as far as 120 s between resends, so a send that stalls when the receiver briefly stops listening can sit idle long after the link is back. The default is off. It is read from the environment of each send, for example `OMDROP_UPLOAD_RTO_CAP=1 omdrop send iPhone video.mov`; a send started from the panel uses the panel's environment. `0`, empty or unset leaves TCP untouched; any other value is refused. It needs Linux 6.15 or newer. On an older kernel the upload proceeds with Linux's defaults and logs a warning.
+
 In `omdrop peers -n` output, `(no response)` means nothing answered on the AirDrop port, and `(anonymous)` means the device answered but withheld its name. To look up names without the Bluetooth announcement, add `--no-wake`; only devices already listening will answer. AWDL addresses change every session.
+
+With omdrop-core, every name a lookup learns is kept for 30 minutes in `$XDG_RUNTIME_DIR/omdrop/peer-names.json`, whichever program ran the lookup. `omdrop peers --json` shows a kept name for as long as its device stays in the table, and `-n` output shows it for a device that didn't answer this time. One named lookup runs at a time. A `peers -n` that starts while another is running doesn't announce or connect: it waits for that lookup and answers with what it learned, or with `--stream` passes on that lookup's names as they arrive, for at most `OMDROP_NAME_WAIT`. An `omdrop send NAME` waits for it too, then runs its own lookup: only a whole lookup of its own shows that one device has the name.
 
 `omdrop skill install` links a skill that tells AI agents how to use `omdrop`, as `omdrop` in each of `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.pi/agent/skills` that exists. Nothing installs it for you: `omdrop setup` only says how, and `omdrop on` never touches it. An existing `omdrop` entry is replaced only when it is a dangling link or a link into a plugin's `skills/omdrop`. `omdrop skill remove` removes those links, and they stay removed.
 
@@ -145,9 +159,9 @@ omdrop visibility contacts
 omdrop visibility everyone          # back to the default
 ```
 
-The panel shows the same choice as **Everyone** and **Contacts Only** tabs under the timer. You can set it while Omdrop is off, and it is saved, so it applies every time you turn Omdrop on.
+The panel's **Receive from** row shows the same choice. Open it to pick **Everyone** or **Contacts only**. You can set it while Omdrop is off, and it is saved, so it applies every time you turn Omdrop on.
 
-The people button at the right of that line opens the known-senders list, with the number of senders beside it. Type an email address or phone number and press Enter to add someone; click a sender to remove them. Changes apply to the next transfer, with no restart.
+While **Contacts only** is chosen, the open row lists your known senders. Type an email address or phone number and press Enter to add someone; click the **×** beside a sender to remove them, or highlight them and press `x` or Delete; the panel asks before it removes anyone. Changes apply to the next transfer, with no restart.
 
 A sender is accepted only if Apple's signature on their identity record is valid, the record matches the certificate on the connection, and one of its identifiers is on your list. Anyone else is refused before any file data is read. An empty list refuses everyone.
 
@@ -213,11 +227,11 @@ What the cache does and doesn't protect against:
 
 ## Privileges
 
-The radio helper, `/usr/lib/omdrop/omdrop-discoverable`, runs as root through `pkexec`, because configuring AWDL needs root: vendor commands to the Broadcom firmware, or monitor-mode frame injection with OWL. The radio backend package installs the helper and a polkit action that covers only that root-owned path: `org.omarchy.omdrop.discover` from omdrop-awdl, `io.github.t4t5.omdrop-owl.discover` from omdrop-owl. It needs no password from your own active session, and an administrator's password from remote or inactive sessions.
+The radio helper, `/usr/lib/omdrop/omdrop-discoverable`, runs as root through `pkexec`, because configuring AWDL needs root: vendor commands to the Broadcom firmware, or monitor-mode frame injection with Owly or omdrop-bcm4360. The radio backend package installs the helper and a polkit action that covers only that root-owned path: `org.omarchy.omdrop.discover` from omdrop-awdl, `io.github.bydash-xyz.omdrop-bcm4360.discover` from omdrop-bcm4360, `io.github.t4t5.omdrop-owl.discover` from omdrop-owl. It needs no password from your own active session, and an administrator's password from remote or inactive sessions.
 
 With omdrop-core installed, its root helper, `/usr/lib/omdrop-core/omdrop-radio`, runs as root instead, through polkit action `org.omarchy.omdrop.radio`, with the same password rules. It runs the radio backend's hooks in `/usr/lib/omdrop/radio/`, and the backend's `omdrop-discoverable` when there are none.
 
-The receiver runs as you, so received files are yours. The firewall rule is added with `sudo ufw` in the install terminal, which normally reuses that terminal's earlier authentication. If UFW drops incoming traffic and no rule lets the receiver's through, for example because UFW was turned on after Omdrop was installed, `omdrop doctor` and the panel say so, and the panel's button adds the rule. They read `/etc/default/ufw` and `/etc/ufw/user6.rules` to tell, which needs no root.
+The receiver runs as you, so received files are yours. It closes any connection that did not arrive on `awdl0`, before TLS, so it refuses other networks even without the firewall rule. The firewall rule is added with `sudo ufw` in the install terminal, which normally reuses that terminal's earlier authentication. If UFW drops incoming traffic and no rule lets the receiver's through, for example because UFW was turned on after Omdrop was installed, `omdrop doctor` and the panel say so, and the panel's button adds the rule. They read `/etc/default/ufw` and `/etc/ufw/user6.rules` to tell, which needs no root.
 
 The AirDrop identity is kept in `~/.omdrop/keys`, or in 1Password; see [Your AirDrop identity](#your-airdrop-identity). If `~/.opendrop/keys` exists and `~/.omdrop` doesn't, Omdrop copies it there once and leaves the original in place for OpenDrop.
 
@@ -232,7 +246,7 @@ omdrop skill remove
 omdrop identity lock                # clear a cached identity
 omarchy plugin remove netmojo.omdrop
 sudo pacman -R omdrop-core          # omdrop-core, if installed
-sudo pacman -R brcmfmac-awdl-dkms   # the radio backend on a Mac; omdrop-owl on a PC
+sudo pacman -R brcmfmac-awdl-dkms   # the radio backend on an Apple Silicon Mac; omdrop-bcm4360 on an Intel MacBook, omdrop-owl on a PC
 rm -rf ~/.omdrop                    # this computer's AirDrop identity
 ```
 

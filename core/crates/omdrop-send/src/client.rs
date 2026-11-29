@@ -3,7 +3,7 @@
 //! it (airdrop-send.py's `AirDropClient`).
 
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +54,8 @@ pub struct Sender {
     pub should_convert: bool,
     /// Per-operation socket timeout; `None` blocks (`--op-timeout 0`).
     pub op_timeout: Option<Duration>,
+    /// Cap the Upload socket's retransmission timeout (#79); off, the Upload keeps stock TCP.
+    pub bound_upload: bool,
 }
 
 /// A file to send: the open file, and the name it travels under.
@@ -180,6 +182,41 @@ fn plist_binary(dict: Dictionary) -> Vec<u8> {
     out
 }
 
+/// Longest peer name kept, in UTF-8 bytes, as for a file name.
+pub const PEER_NAME_MAX_BYTES: usize = 255;
+
+/// A peer's `ReceiverComputerName` as Omdrop shows it, or `None` when
+/// nothing is left. The name is whatever the device in range chose, and it is
+/// printed into `--list` rows, the panel's tiles and logs: a line break forges
+/// another row, an escape sequence drives the terminal, bidirectional and
+/// zero-width characters disguise one name as another, and nothing bounds
+/// its length. Removes C0 and C1 controls, DEL, the line and paragraph
+/// separators, bidi embeddings, overrides and isolates, and zero-width
+/// characters, then keeps at most [`PEER_NAME_MAX_BYTES`] bytes (whole
+/// characters) and trims surrounding whitespace. Omdrop's Python programs
+/// apply the same rules.
+pub fn clean_peer_name(raw: &str) -> Option<String> {
+    let mut name = String::new();
+    for c in raw.chars().filter(|&c| {
+        !matches!(
+            c,
+            '\u{0}'..='\u{1f}'
+                | '\u{7f}'..='\u{9f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+    }) {
+        if name.len() + c.len_utf8() > PEER_NAME_MAX_BYTES {
+            break;
+        }
+        name.push(c);
+    }
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// One receiver and the connection to it.
 pub struct Client<'a> {
     pub sender: &'a Sender,
@@ -273,7 +310,8 @@ impl<'a> Client<'a> {
         Ok((status == 200, body))
     }
 
-    /// /Discover: the receiver's name, or `None` when it answered without one.
+    /// /Discover: the receiver's name, cleaned by [`clean_peer_name`], or
+    /// `None` when it answered without one.
     pub fn discover(&mut self) -> io::Result<Option<String>> {
         let mut body = Dictionary::new();
         body.insert(
@@ -304,7 +342,7 @@ impl<'a> Client<'a> {
             list_repr(&keys)
         ));
         Ok(match dict.get("ReceiverComputerName") {
-            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::String(s)) => clean_peer_name(s),
             Some(Value::Integer(i)) => Some(i.to_string()),
             _ => None,
         })
@@ -461,6 +499,25 @@ impl<'a> Client<'a> {
             ("TotalBytes", total.to_string()),
             ("TransferID", tid.clone()),
         ];
+        if self.sender.bound_upload {
+            if self.conn.as_ref().is_none_or(|c| c.closed) {
+                self.reconnect()?;
+            }
+            if let Some(conn) = self.conn.as_ref() {
+                match conn.bound_upload_retransmits() {
+                    Ok(crate::http::UploadTcp::Capped) => {}
+                    Ok(crate::http::UploadTcp::Stock(e)) => self.log.warning(
+                        "airdrop",
+                        &format!("upload keeps stock TCP retransmissions: {e}"),
+                    ),
+                    Err(e) => {
+                        // As post() does after a failed exchange: this socket is in no known state.
+                        self.conn = None;
+                        return Err(e);
+                    }
+                }
+            }
+        }
         let mode = debugdump::mode(self.sender.verbose);
         let mut cpio_bytes = 0u64;
         let mut dvzip_bytes = 0u64;
@@ -479,12 +536,18 @@ impl<'a> Client<'a> {
                 inner: dvzip,
                 count: 0,
             });
+            let mut meter = Meter::new(log, total);
             for f in files {
                 let mut data = &f.file;
                 data.seek(SeekFrom::Start(0))?;
                 let meta = f.file.metadata()?;
-                cpio.append_file(&f.name, &meta, &mut data)?;
+                let mut metered = Metered {
+                    inner: data,
+                    meter: &mut meter,
+                };
+                cpio.append_file(&f.name, &meta, &mut metered)?;
             }
+            meter.finish();
             let counted = cpio.finish()?;
             cpio_bytes = counted.count;
             let wire = counted.inner.finish()?;
@@ -528,6 +591,71 @@ impl<'a> Client<'a> {
             }
         }
         result.map(|(ok, _)| ok)
+    }
+}
+
+/// How often an upload reports its progress, at most.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// An upload's file bytes against `TotalBytes`, as `UPLOAD progress <sent>/<total>`
+/// send lines; `omdrop send` turns them into `\r<sent> / <total> bytes`.
+struct Meter<'l> {
+    log: &'l Logger,
+    total: u64,
+    sent: u64,
+    shown: Option<(u64, Instant)>,
+}
+
+impl<'l> Meter<'l> {
+    fn new(log: &'l Logger, total: u64) -> Self {
+        Meter {
+            log,
+            total,
+            sent: 0,
+            shown: None,
+        }
+    }
+
+    fn add(&mut self, n: u64) {
+        self.sent += n;
+        if self
+            .shown
+            .is_none_or(|(_, at)| at.elapsed() >= PROGRESS_EVERY)
+        {
+            self.show();
+        }
+    }
+
+    /// The last step, so the final count is always reported.
+    fn finish(&mut self) {
+        if self.shown.is_none_or(|(sent, _)| sent != self.sent) {
+            self.show();
+        }
+    }
+
+    fn show(&mut self) {
+        let line = format!(
+            "{} UPLOAD progress {}/{}",
+            self.log.t(),
+            self.sent,
+            self.total
+        );
+        self.log.send(&line);
+        self.shown = Some((self.sent, Instant::now()));
+    }
+}
+
+/// A file read into the archive, counted as it goes.
+struct Metered<'m, 'l, R: Read> {
+    inner: R,
+    meter: &'m mut Meter<'l>,
+}
+
+impl<R: Read> Read for Metered<'_, '_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.meter.add(n as u64);
+        Ok(n)
     }
 }
 

@@ -6,17 +6,20 @@ receiver (`airdrop-serve.py`, on `awdl0`, TCP 8771). The **radio backend** makes
 [omdrop-awdl](https://github.com/netmojo-systems/omdrop-awdl), for the Broadcom
 Wi-Fi in Apple Silicon Macs, whose firmware speaks AWDL.
 
-Another backend can drive a different radio. For example,
-[omdrop-owl](https://github.com/t4t5/omdrop-owl) runs AWDL in userspace through
-OWL on a MediaTek MT7925. The plugin finds the backend's helpers in
-`/usr/lib/omdrop`, on `PATH`, or through `OMDROP_DISCOVERABLE` and
-`OMDROP_SENDER`, and calls them as below.
+Another backend can drive a different radio. For example, omdrop-owl, from
+[Owly](https://github.com/t4t5/owly), runs AWDL in userspace through Owly's
+radio service on cards such as the MediaTek MT7925, and
+[omdrop-bcm4360](https://github.com/bydash-xyz/omdrop-bcm4360) runs it in
+userspace over Broadcom's `wl` driver on Intel MacBooks with the BCM4360. The
+plugin finds the backend's helpers in `/usr/lib/omdrop`, on `PATH`, or through
+`OMDROP_DISCOVERABLE` and `OMDROP_SENDER`, and calls them as below.
 
 This page describes the interface the bash and Python programs use. Omdrop
 runs omdrop-core (`core/`) instead wherever the radio backend supports it:
-today omdrop-awdl, with omdrop-owl to follow once it ships core's hooks
-(#73). Core uses the same `omdrop-discoverable` when a backend ships nothing
-else. A backend can instead provide per-operation hooks in
+today omdrop-awdl, omdrop-bcm4360, and omdrop-owl from 0.4.0, which ships
+core's hooks; `setup` and `doctor` offer core with omdrop-awdl and omdrop-owl
+(#73). Core uses the same `omdrop-discoverable` when a
+backend ships nothing else. A backend can instead provide per-operation hooks in
 `/usr/lib/omdrop/radio/`, as described in
 [the backend contract](../core/docs/backend-contract.md); core then drives the
 radio through them directly.
@@ -113,6 +116,12 @@ as it does a helper that doesn't answer:
 - `omdrop install-driver` builds the pinned driver when the installed one is
   older, as well as the receiver's packages and the firewall rule. It refuses
   with the probe's `hardware` sentence when `hardware` is false.
+- When the probe's `module` is `kernel` (omdrop-awdl 0.10.6 and later), the
+  running kernel's own brcmfmac does AWDL and the package's DKMS build stands
+  aside, so the `driver` item and `install-driver` call the update AirDrop's
+  helpers, not the Wi-Fi driver. It is still required: the pin carries
+  userspace fixes. Any other value, or none, keeps the driver wording; Omdrop
+  never guesses this from module paths or kernel versions.
 - Messages that ask for a newer helper say `omdrop install-driver`.
 
 The plugin's own `bin/omdrop` asks `omdrop-discoverable`, which doesn't answer

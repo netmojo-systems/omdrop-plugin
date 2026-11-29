@@ -77,17 +77,35 @@ pub fn window_remaining() -> Option<i64> {
         return None;
     }
     let us = span_microseconds(&span)?;
+    let now = clock_secs(libc::CLOCK_MONOTONIC)?;
+    let secs = (us as f64 / 1e6 - now) as i64;
+    (secs > 0).then_some(secs)
+}
+
+fn clock_secs(clock: libc::clockid_t) -> Option<f64> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid timespec for clock_gettime to fill.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
         return None;
     }
-    let now = ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9;
-    let secs = (us as f64 / 1e6 - now) as i64;
-    (secs > 0).then_some(secs)
+    Some(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9)
+}
+
+/// Seconds this computer has spent asleep since it booted. CLOCK_BOOTTIME
+/// counts a suspend and CLOCK_MONOTONIC does not, so the difference grows by
+/// the length of each sleep and holds still otherwise.
+pub fn suspended_secs() -> Option<f64> {
+    Some(clock_secs(libc::CLOCK_BOOTTIME)? - clock_secs(libc::CLOCK_MONOTONIC)?)
+}
+
+/// Whether the computer has slept since `before`, a `suspended_secs` reading.
+/// A second is far above what two clock reads can drift apart while awake,
+/// and far below any real suspend.
+pub fn slept_since(before: f64) -> Option<bool> {
+    suspended_secs().map(|now| now - before >= 1.0)
 }
 
 /// The µs line of `systemd-analyze timespan`, skipping the first line, which
@@ -454,7 +472,8 @@ fn add_senders(f: &Path, ids: &[String]) -> std::io::Result<()> {
     };
     let original = text.len();
     for id in ids {
-        if text.lines().any(|l| l == id) {
+        let id = id.trim();
+        if text.lines().any(|l| same_sender(l, id)) {
             continue;
         }
         // An entry appended to a last line with no newline would be glued to it.
@@ -472,11 +491,17 @@ fn add_senders(f: &Path, ids: &[String]) -> std::io::Result<()> {
     file.write_all(&text.as_bytes()[original..])
 }
 
+/// Whether two entries name the Apple ID the receiver would hash for them.
+fn same_sender(line: &str, id: &str) -> bool {
+    use omdrop_proto::contacts::normalize;
+    normalize(line).is_some_and(|n| Some(n) == normalize(id))
+}
+
 fn remove_senders(f: &Path, ids: &[String]) -> std::io::Result<()> {
     let text = String::from_utf8_lossy(&std::fs::read(f)?).into_owned();
     let mut out = String::new();
     for line in text.lines() {
-        if !ids.iter().any(|id| id == line) {
+        if !ids.iter().any(|id| same_sender(line, id)) {
             out.push_str(line);
             out.push('\n');
         }
@@ -721,5 +746,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "a@b.co\nc@d.co\n");
         remove_senders(&f, &["a@b.co".to_string(), "c@d.co".to_string()]).unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "");
+    }
+
+    #[test]
+    fn removal_matches_the_identity_the_receiver_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("known-senders");
+        std::fs::write(&f, "\u{a0}+1 (604) 555-0100\u{a0}\n# Friend@Example.com\n").unwrap();
+        add_senders(
+            &f,
+            &[
+                "16045550100".to_string(),
+                " Friend@Example.com ".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "\u{a0}+1 (604) 555-0100\u{a0}\n# Friend@Example.com\nFriend@Example.com\n"
+        );
+        remove_senders(
+            &f,
+            &[
+                "+1 (604) 555-0100".to_string(),
+                "friend@example.com".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "# Friend@Example.com\n"
+        );
     }
 }

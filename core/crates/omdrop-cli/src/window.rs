@@ -175,6 +175,9 @@ pub fn cmd_on(args: &[String]) -> i32 {
     // lock, so `off` can interrupt it. Then, under the lock, `window`
     // refuses if an `off` ran meanwhile, and otherwise fixes this window's
     // identity; the lock is held until the receiver and radio are up.
+    // From here to the end a cancel is a flag, acted on between steps by
+    // undoing whatever has started, so `omdrop send` can rely on it.
+    crate::proc::hold_signals();
     let name = effective_name();
     let begun = id(&["begin", "--name", &name], Out::Capture, true);
     if begun.code != 0 {
@@ -188,10 +191,17 @@ pub fn cmd_on(args: &[String]) -> i32 {
             identity_notice(v);
         }
     }
+    if caught().is_some() {
+        crate::proc::cancelled(None);
+    }
     let lock = identity_lock();
+    // A repeated `on` re-arms a window that is already open, so a cancel
+    // finishes it rather than undoing what it found.
+    let repeated = c.window_file().exists();
     let win = id(&["window", "--seq", &seq], Out::Capture, true);
     if win.code == 3 {
         drop(lock);
+        crate::proc::release_signals_or(|| crate::proc::cancelled(None));
         errln!("Omdrop was turned off while it was starting.");
         return 0;
     }
@@ -213,6 +223,23 @@ pub fn cmd_on(args: &[String]) -> i32 {
         id(&["stop-begin"], Out::Null, false);
         id(&["stop-end"], Out::Null, false);
     };
+    let cancelled_before_radio = || {
+        if !repeated && caught().is_some() {
+            cancel_window();
+            identity_abort();
+            crate::proc::cancelled(None);
+        }
+    };
+    cancelled_before_radio();
+    // A blocking step after the hold gives way to a cancel, so the undo
+    // runs at once; a repeated `on` finishes its steps instead.
+    let step = |cmd: &mut Command| -> Option<i32> {
+        if repeated {
+            Some(cmd.status().map_or(127, crate::proc::code_of))
+        } else {
+            crate::proc::run_unless_cancelled(cmd)
+        }
+    };
 
     cancel_window();
     let self_exe = c.command_path().to_string_lossy().into_owned();
@@ -220,17 +247,32 @@ pub fn cmd_on(args: &[String]) -> i32 {
     // The 1Password cache's hard expiry is absolute: a window still open then
     // is turned off, because a kernel timeout cannot reach a key the receiver
     // has already loaded. A window that cannot arm it does not start.
+    //
+    // On the wall clock: an --on-active timer is monotonic and stops while the
+    // computer sleeps, so a window that slept through its expiry stayed open,
+    // its receiver holding the expired key, for as long as it had slept (31
+    // hours on 2026-11-07). The monotonic span stays beside it, because
+    // systemd never fires a calendar time already in the past.
     if let Some(exp) = expiry.filter(|e| source == "1password" && !e.is_empty()) {
-        let n = exp.trim().parse::<i64>().unwrap_or(0);
-        let on_active = format!("--on-active={}s", if n > 0 { n } else { 1 });
+        let n = exp.trim().parse::<i64>().unwrap_or(0).max(1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let on_active = format!("--on-active={n}s");
+        let on_calendar = format!("--on-calendar=@{}", now + n);
         let unit = format!("--unit={ID_EXPIRY}");
-        if run(
-            "systemd-run",
-            &[
-                "--user", "--quiet", &on_active, &unit, &self_exe, "off", "--force",
-            ],
-        ) != 0
-        {
+        let armed = step(Command::new("systemd-run").args([
+            "--user",
+            "--quiet",
+            &on_active,
+            &on_calendar,
+            &unit,
+            &self_exe,
+            "off",
+            "--force",
+        ]));
+        cancelled_before_radio();
+        if armed != Some(0) {
             identity_abort();
             die(
                 "The AirDrop receiver would not start: the identity cache's expiry could not be armed.",
@@ -250,9 +292,11 @@ pub fn cmd_on(args: &[String]) -> i32 {
         Mode::Timed => watch.extend(["--window", dur.as_str()]),
         Mode::Forever => {}
     }
-    if run("systemd-run", &watch) != 0 {
+    let watching = step(Command::new("systemd-run").args(&watch));
+    if watching != Some(0) && caught().is_none() {
         errln!("receiving, but nothing is watching for arrivals");
     }
+    cancelled_before_radio();
 
     // Receiver FIRST when it can start, radio second: a window once
     // advertised 16 s before the receiver listened, and 45 SYNs were answered
@@ -272,9 +316,9 @@ pub fn cmd_on(args: &[String]) -> i32 {
             err
         })
     };
-    // A start cancelled while the radio comes up is undone like a failed
-    // one before saying "Cancelled.": the bash died there and left the
-    // receiver up with no window (deliberately different).
+    // A start cancelled while the radio comes up, or at any step after, is
+    // undone like a failed one before saying "Cancelled.": the bash died
+    // there and left the receiver up with no window (deliberately different).
     let undo_and_cancel = |receiver_up: bool| -> ! {
         cancel_window();
         if receiver_up {
@@ -285,13 +329,17 @@ pub fn cmd_on(args: &[String]) -> i32 {
         crate::proc::cancelled(None)
     };
     if awdl_link_local() {
-        if !start_receiver() {
+        if !start_receiver(false) {
             cancel_window();
             identity_abort();
             die("The AirDrop receiver would not start.");
         }
+        if !repeated && caught().is_some() {
+            undo_and_cancel(true);
+        }
         match radio_up(&radio_secs) {
             Radio::Up => {}
+            Radio::Cancelled if repeated => {}
             Radio::Cancelled => undo_and_cancel(true),
             Radio::Failed(err) => {
                 cancel_window();
@@ -304,6 +352,7 @@ pub fn cmd_on(args: &[String]) -> i32 {
     } else {
         match radio_up(&radio_secs) {
             Radio::Up => {}
+            Radio::Cancelled if repeated => {}
             Radio::Cancelled => undo_and_cancel(false),
             Radio::Failed(err) => {
                 cancel_window();
@@ -314,12 +363,15 @@ pub fn cmd_on(args: &[String]) -> i32 {
                 radio_failed(err);
             }
         }
-        if !start_receiver() {
+        if !start_receiver(false) {
             cancel_window();
             radio_stop();
             identity_abort();
             die("The AirDrop receiver would not start.");
         }
+    }
+    if !repeated && caught().is_some() {
+        undo_and_cancel(true);
     }
 
     // Receiving works from here, so this is where the clock starts. The
@@ -328,28 +380,39 @@ pub fn cmd_on(args: &[String]) -> i32 {
     if mode == Mode::Timed {
         let on_active = format!("--on-active={dur}");
         let unit = format!("--unit={WINDOW}");
-        if run(
-            "systemd-run",
-            &[
-                "--user", "--quiet", &on_active, &unit, &self_exe, "off", "--force",
-            ],
-        ) != 0
-        {
+        let armed = step(Command::new("systemd-run").args([
+            "--user", "--quiet", &on_active, &unit, &self_exe, "off", "--force",
+        ]));
+        if armed.is_none() {
+            undo_and_cancel(true);
+        }
+        if armed != Some(0) {
             die(format!(
                 "receiving, but the {dur} window could not be armed -- turn it off yourself"
             ));
         }
         if helper {
-            run_quiet(
-                "pkexec",
-                &[
-                    c.discoverable.as_os_str(),
-                    "start".as_ref(),
-                    radio_secs.as_ref(),
-                ],
+            let rearmed = step(
+                Command::new("pkexec")
+                    .args([
+                        c.discoverable.as_os_str(),
+                        "start".as_ref(),
+                        radio_secs.as_ref(),
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
             );
+            if rearmed.is_none() {
+                undo_and_cancel(true);
+            }
         }
     }
+    crate::proc::release_signals_or(|| {
+        if repeated {
+            crate::proc::cancelled(None);
+        }
+        undo_and_cancel(true);
+    });
     drop(lock);
     crate::status::cmd_status(&[])
 }
@@ -361,7 +424,7 @@ pub fn cmd_on(args: &[String]) -> i32 {
 /// going to work, such as one waiting for a closing window and then a slow
 /// `up`. The identity lock is held meanwhile, so without a bound a hung
 /// helper would hang every `off` too.
-pub const RADIO_START_LIMIT: Duration = Duration::from_secs(720);
+pub const RADIO_START_LIMIT: Duration = Duration::from_secs(900);
 
 enum Radio {
     Up,
@@ -533,7 +596,8 @@ pub fn last_radio_line(out: &str) -> String {
 /// refused with no attempt made -- the morning after a receiver could not
 /// rebind 8771. Clearing the latch costs nothing. The unit and identity are
 /// brought up to date first, so a plugin update needs no separate setup.
-fn start_receiver() -> bool {
+/// `restart` replaces a receiver that is already running.
+fn start_receiver(restart: bool) -> bool {
     let c = ctx();
     let Some(plugin) = c.plugin_dir() else {
         errln!("omdrop cannot tell where it is installed.");
@@ -550,7 +614,8 @@ fn start_receiver() -> bool {
     // cannot create the directory.
     let _ = crate::util::mkdir_private(&c.state_dir().join("debug"));
     run_quiet("systemctl", &["--user", "reset-failed", UNIT]);
-    run("systemctl", &["--user", "start", UNIT]) == 0
+    let verb = if restart { "restart" } else { "start" };
+    run("systemctl", &["--user", verb, UNIT]) == 0
 }
 
 /// Sends in progress, one marker per `omdrop send` process naming where it
@@ -623,8 +688,14 @@ pub fn cmd_off(args: &[String]) -> i32 {
 /// publish into this window; the receiver stops before the identity it
 /// loaded is released; the window file goes last.
 fn off_under_lock() {
-    let c = ctx();
     let lock = identity_lock();
+    off_locked();
+    drop(lock);
+}
+
+/// `off_under_lock`'s steps, for a caller already holding the lock.
+fn off_locked() {
+    let c = ctx();
     id(&["stop-begin"], Out::Inherit, true);
     if run("systemctl", &["--user", "stop", UNIT]) != 0 {
         die("The AirDrop receiver would not stop.");
@@ -636,7 +707,159 @@ fn off_under_lock() {
         run_quiet("pkexec", &[c.discoverable.as_os_str(), "stop".as_ref()]);
     }
     id(&["stop-end"], Out::Inherit, true);
-    drop(lock);
+}
+
+/// Bring back the window that was open when the computer went to sleep.
+///
+/// A radio backend may end a window before the computer sleeps: omdrop-awdl's
+/// sleep hook stops it and removes awdl0, because an awdl0 left in place
+/// across a suspend kept Wi-Fi from reconnecting (omdrop-awdl #67). Nothing
+/// brought the window back, so after a sleep a window opened until you turn
+/// it off still read as on, its receiver listening on an interface that was
+/// gone, and nobody could see it (2026-11-07). `omdrop watch` runs this, in a
+/// unit of its own, when it sees that the computer has slept.
+///
+/// The window keeps what it had: its watcher, its identity and its
+/// deadlines. The radio comes up again, for what is left of a timed window,
+/// and the receiver restarts on the new awdl0. A window that cannot come back
+/// is turned off, so that it never reads as on while nobody can see it.
+///
+/// An `off` and then an `on` can replace the window while the radio comes
+/// up. That `on`'s own start finds this one in the radio's gate and gets 5,
+/// which `on` takes as up, so its span was never applied: the radio keeps
+/// this start's, or stays down if this start failed. So the radio is then
+/// brought up again with the replacement's span, by the same steps.
+pub fn cmd_resume() -> i32 {
+    let c = ctx();
+    let active = |unit: &str| {
+        run_quiet(
+            "systemctl",
+            &["--user", "is-active", &format!("{unit}.service")],
+        ) == 0
+    };
+    // A deadline that came due (during the sleep, or since) is turning the
+    // window off, and waits for the identity lock.
+    let closing = || active(WINDOW) || active(ID_EXPIRY);
+    // Which window this is: an `off` and then an `on` leave a watcher
+    // running, but a different one.
+    let invocation = || {
+        crate::proc::capture_ok(
+            "systemctl",
+            &[
+                "--user",
+                "show",
+                &format!("{WATCH}.service"),
+                "-p",
+                "InvocationID",
+                "--value",
+            ],
+        )
+        .unwrap_or_default()
+    };
+    let helper = is_executable(&c.discoverable);
+    let radio_stop = || {
+        if helper {
+            run_quiet("pkexec", &[c.discoverable.as_os_str(), "stop".as_ref()]);
+        }
+    };
+
+    let mut lock = identity_lock();
+    // `off` ran first, or a deadline is closing the window.
+    if !active(WATCH) || closing() {
+        return 0;
+    }
+    // The backend kept the window through the sleep.
+    if receiving() && crate::status::radio_status().is_some_and(|r| r.visible) {
+        return 0;
+    }
+    let original = invocation();
+    let mut window = original.clone();
+    let before = crate::status::suspended_secs();
+    loop {
+        let span = match crate::status::watch_mode() {
+            Some("timed") => match crate::status::window_remaining() {
+                Some(left) => left,
+                // Its time is up; its timer's `off` may be on the way.
+                None => {
+                    off_locked();
+                    return 0;
+                }
+            },
+            _ => 0,
+        };
+        // Not under the lock, unlike `on`: the receiver holds the identity's
+        // key, and a hard expiry that comes due during the radio's wait (up
+        // to RADIO_START_LIMIT) must be able to stop it at once. The receiver
+        // stays up meanwhile, so the panel says the radio is coming up.
+        drop(lock);
+        let radio = radio_up(&span.to_string());
+        if matches!(radio, Radio::Cancelled) {
+            // A start abandoned partway may still finish.
+            radio_stop();
+            crate::proc::cancelled(None)
+        }
+        lock = identity_lock();
+        // An `off` ran during the wait. It may have stopped the radio before
+        // this start finished, so stop it again, and leave the rest to it.
+        if !active(WATCH) {
+            radio_stop();
+            return 0;
+        }
+        // An `on` replaced the window during the wait, and has finished: it
+        // holds the lock until it has. Give the radio that window's span.
+        let now = invocation();
+        if now != window {
+            window = now;
+            continue;
+        }
+        if closing() {
+            return 0;
+        }
+        // A replacement started its own receiver. This window's restarts only
+        // once awdl0 is back: its unit waits for awdl0's address, and the one
+        // it was listening on went with the old awdl0.
+        let failed = match radio {
+            Radio::Up if window != original || start_receiver(true) => None,
+            Radio::Up => Some("The AirDrop receiver would not start.".to_string()),
+            Radio::Failed(err) if err.is_empty() => {
+                Some("The AirDrop radio could not be started.".to_string())
+            }
+            Radio::Failed(err) => Some(err),
+            Radio::Cancelled => unreachable!("a cancelled start exits above"),
+        };
+        if let Some(err) = failed {
+            // Asleep again before it was back: the sleep hook ends a start in
+            // flight. The window stays as it was, and the next resume retries.
+            if before.and_then(crate::status::slept_since).unwrap_or(false) {
+                errln!("omdrop resume: {err}");
+                errln!(
+                    "omdrop resume: the computer slept again meanwhile, so the window stays and comes back when it wakes."
+                );
+                return 1;
+            }
+            errln!("omdrop resume: {err}");
+            errln!("omdrop resume: the window could not come back, so Omdrop is turning off.");
+            off_locked();
+            return 1;
+        }
+        // As `on` does: a timed window's radio came up counting down from what
+        // was left when it started, so ask it again with what is left now.
+        if helper
+            && span > 0
+            && let Some(left) = crate::status::window_remaining()
+        {
+            run_quiet(
+                "pkexec",
+                &[
+                    c.discoverable.as_os_str(),
+                    "start".as_ref(),
+                    left.to_string().as_ref(),
+                ],
+            );
+        }
+        drop(lock);
+        return crate::status::cmd_status(&[]);
+    }
 }
 
 pub fn cmd_toggle(args: &[String]) -> i32 {
@@ -927,8 +1150,10 @@ fn plugin_packaged(plugin: &Path) -> bool {
 /// A previous installation (a git or marketplace clone, or a link to another
 /// copy) is replaced only after the user agrees, which needs a terminal; the
 /// panel's first `omdrop on` runs setup without one, so it is left in place
-/// with a warning. A replaced clone is moved aside to a hidden directory,
-/// which the shell ignores, not deleted. Same as the plugin's bash.
+/// with a warning. A replaced clone goes to the trash with `gio trash`, where
+/// Files shows it (#87); without gio, or if that fails, it is moved aside to a
+/// hidden directory, which the shell ignores. It is never deleted. Same as the
+/// plugin's bash.
 /// OMDROP_PACKAGE_ROOT moves /usr for tests; it only decides whether setup
 /// links the plugin into the user's own home, so it grants nothing.
 fn link_plugin(plugin: &Path) -> bool {
@@ -987,6 +1212,14 @@ fn link_plugin(plugin: &Path) -> bool {
                 errln!("omdrop could not remove the link {}.", target.display());
                 return false;
             }
+        } else if crate::util::have("gio") && {
+            // Judged by the result: a copy that is gone went to the trash.
+            run_quiet("gio", &[std::ffi::OsStr::new("trash"), target.as_os_str()]);
+            !lexists(&target)
+        } {
+            outln!(
+                "Moved the previous installation to the trash. Restore it from Files if needed."
+            );
         } else {
             let (_, stamp) = crate::proc::capture("date", &["+%Y%m%d-%H%M%S"]);
             let stamp = String::from_utf8_lossy(&stamp).trim().to_string();

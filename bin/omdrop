@@ -70,8 +70,9 @@ version_ge() {
 # applies CORE_MIN and OMDROP_IMPLEMENTATION before core runs. When a core
 # this plugin can use is installed, every command goes to it, and
 # `exec -a "$0"` lets core find this plugin through the path we were run as.
-# Core moves to /usr/bin/omdrop only once omdrop-owl runs on it and cores
-# older than this hand-off are gone.
+# Core moves to /usr/bin/omdrop only once it is offered on every backend that
+# ships its hooks (omdrop-owl is not yet) and cores older than this hand-off
+# are gone.
 # OMDROP_IMPLEMENTATION picks the stack: python keeps this script and the
 # Python programs; rust requires a usable core; unset uses core when a usable
 # one is installed. Anything else is refused, so a typo cannot quietly pick a
@@ -92,15 +93,26 @@ version_ge() {
 # installed another way. Asking costs about a millisecond. Raise CORE_MIN, and
 # core's pkgver with it, when the plugin starts relying on something newer:
 # 0.1.3 pins omdrop-awdl 0.10.0 (install-driver goes to core, so an older core
-# would build the older driver), and 0.1.4 has #57's HEIC previews and Files
-# fallback, which an older core would silently lack.
+# would build the older driver), 0.1.4 has #57's HEIC previews and Files
+# fallback, which an older core would silently lack, 0.1.7 has Apple's
+# renewed Application Integration CA: an older core trusts the copy that
+# expired on 2026-10-21 and refuses Contacts Only senders it issued (#75),
+# while the Python receiver beside this script has the renewed one, and 0.1.8
+# pins omdrop-awdl 0.10.1 and writes one arrival record per file, which this
+# plugin's `omdrop watch` and panel expect (#106-#108), and 0.1.11 waits for
+# omdrop-awdl 0.10.4's boot-time warm-up: an older core refuses a start the
+# warm-up holds with the code for "already starting", so `omdrop on` reports
+# success with no window, while omdrop-discoverable beside it waits (#115),
+# 0.1.17 pins omdrop-awdl 0.10.8: an older core calls 0.10.7 current, and
+# 0.1.18 pins 0.11.0 and answers the panel's `received`.
 #
 # Core also needs a radio backend that ships its hooks (core's
-# docs/backend-contract.md): omdrop-awdl from 0.10.0 does, omdrop-owl does not
-# yet. Without them this script and the Python programs run, so a core that
-# arrives with the omdrop package never drives a backend it has not been
-# tested with. The check is one file test. OMDROP_HOOKS moves it for tests.
-CORE_MIN=0.1.4
+# docs/backend-contract.md): omdrop-awdl from 0.10.0 does, and so does
+# omdrop-owl from 0.4.0. Without them this script and the Python programs run.
+# Hooks are enough for a core that is already installed to run, and
+# core_supported decides where it is offered: omdrop-awdl, and omdrop-owl with
+# its hooks. The check is one file test. OMDROP_HOOKS moves it for tests.
+CORE_MIN=0.1.18
 CORE_TOO_OLD=
 CORE_NO_HOOKS=
 core_version() {
@@ -108,6 +120,26 @@ core_version() {
 }
 OMDROP_CORE="${OMDROP_CORE:-/usr/lib/omdrop-core/omdrop}"
 OMDROP_HOOKS="${OMDROP_HOOKS:-/usr/lib/omdrop/radio}"
+
+# The panel polls every ten seconds, so a window opened or a setting changed
+# from a terminal could show the old state for that long. These commands tell
+# it to look again once they finish, whichever implementation ran them, and
+# whether they succeeded or not: a failed `on` changes state too. Best effort:
+# no Omarchy shell, no panel, or an older panel without `refresh`, and nothing
+# happens. `identity` is on it because `identity lock` ends a window, and
+# `resume`, which core's watcher runs after a sleep, because it brings a
+# window back or ends it.
+# `status` is not on the list; the panel's refresh runs it.
+changes_panel() {
+  case "${1:-}" in
+    on|start|off|stop|toggle|resume|name|dir|sound|limit|visibility|vis|viz|senders|identity|handle) return 0 ;;
+  esac
+  return 1
+}
+panel_refresh() {
+  command -v omarchy-shell >/dev/null 2>&1 || return 0
+  timeout -k 1 2 omarchy-shell -q netmojo.omdrop refresh </dev/null >/dev/null 2>&1 || true
+}
 case "${OMDROP_IMPLEMENTATION:-}" in
   python) ;;
   rust|'')
@@ -123,6 +155,13 @@ case "${OMDROP_IMPLEMENTATION:-}" in
       else
         CORE_TOO_OLD=$(core_version)
         if [[ -n "$CORE_TOO_OLD" ]] && version_ge "$CORE_TOO_OLD" "$CORE_MIN"; then
+          if changes_panel "${1:-}"; then
+            # A subshell, so core still sees this script as $0.
+            (exec -a "$0" "$OMDROP_CORE" "$@")
+            rc=$?
+            panel_refresh
+            exit "$rc"
+          fi
           exec -a "$0" "$OMDROP_CORE" "$@"
         fi
         CORE_TOO_OLD=${CORE_TOO_OLD:-unknown}
@@ -153,7 +192,7 @@ esac
 # A fallback that silently substitutes for the real value is the same class of
 # defect as a status line reporting a state that was never entered, so this one
 # says when it is guessing, and says when the two disagree.
-VERSION_FALLBACK=0.18.0
+VERSION_FALLBACK=0.20.0
 omdrop_version() {
   local dir manifest version= real
   real=$(readlink -f "$0" 2>/dev/null) || real="$0"
@@ -774,8 +813,10 @@ manifest_version() {
 # A previous installation -- a git or marketplace clone, or a link to another
 # copy -- is replaced only after the user says so, which needs a terminal. The
 # panel's first `omdrop on` runs setup without one; then it is left in place
-# with a warning, and the next `omdrop setup` asks. A replaced clone is moved
-# aside to a hidden directory, which the shell ignores, not deleted. Returns 0
+# with a warning, and the next `omdrop setup` asks. A replaced clone goes to
+# the trash with `gio trash`, where Files shows it (#87); without gio, or if
+# that fails, it is moved aside to a hidden directory, which the shell
+# ignores. It is never deleted. Returns 0
 # when it linked the plugin. OMDROP_PACKAGE_ROOT moves /usr for tests; it only
 # decides whether setup links the plugin into the user's own home.
 PLUGIN_ID=netmojo.omdrop
@@ -812,6 +853,9 @@ link_plugin() {
     esac
     if [[ -L "$target" ]]; then
       rm -f "$target" || { echo "omdrop could not remove the link $target." >&2; return 1; }
+    elif command -v gio >/dev/null 2>&1 \
+         && { gio trash "$target" >/dev/null 2>&1; [[ ! -e "$target" && ! -L "$target" ]]; }; then
+      echo "Moved the previous installation to the trash. Restore it from Files if needed."
     else
       aside="$dir/.$PLUGIN_ID.replaced-$(date +%Y%m%d-%H%M%S)"
       mv "$target" "$aside" || { echo "omdrop could not move $target aside, so it left it in place." >&2; return 1; }
@@ -926,18 +970,50 @@ cmd_setup() {
 # installed the plugin before the driver.
 # Each line is "id<TAB>sentence": the id is for the panel, which offers to fix
 # the one thing it can, and the sentence is for the person reading it.
-# Broadcom (vendor 0x14e4) network hardware on PCI, which is where Apple's
-# Wi-Fi sits on Apple Silicon. Without it the driver cannot help: a VM such as
-# Try Omarchy, or another laptop, has no AWDL-capable radio to configure, and
-# building a kernel module there only fails.
-apple_broadcom_wifi() {
+# The device ID of the first Broadcom (vendor 0x14e4) network controller on
+# PCI, or nothing. OMDROP_SYSFS lets the tests describe the hardware instead of
+# depending on the machine they run on.
+broadcom_wifi_device() {
   local d
-  # OMDROP_SYSFS lets the tests describe the hardware instead of depending on
-  # the machine they run on.
   for d in "${OMDROP_SYSFS:-/sys}"/bus/pci/devices/*; do
-    [[ "$(cat "$d/vendor" 2>/dev/null)" == 0x14e4 && "$(cat "$d/class" 2>/dev/null)" == 0x0280* ]] && return 0
+    if [[ "$(cat "$d/vendor" 2>/dev/null)" == 0x14e4 && "$(cat "$d/class" 2>/dev/null)" == 0x0280* ]]; then
+      cat "$d/device" 2>/dev/null || echo unknown
+      return 0
+    fi
   done
   return 1
+}
+
+# Apple Silicon, by its device tree: the root node is compatible with
+# "apple,<board>". Intel Macs have Broadcom Wi-Fi too, but neither the AWDL
+# firmware Asahi loads from macOS nor the Asahi kernel omdrop-awdl builds
+# against, so its package does not even build there (arch=aarch64).
+apple_silicon() {
+  tr '\0' '\n' 2>/dev/null <"${OMDROP_SYSFS:-/sys}/firmware/devicetree/base/compatible" \
+    | grep -q '^apple,'
+}
+
+# Broadcom network hardware on an Apple Silicon Mac, which is where Apple's
+# Wi-Fi sits. Without it the driver cannot help: a VM such as Try Omarchy, an
+# Intel Mac, or another laptop has no radio it can configure, and building a
+# kernel module there only fails.
+apple_broadcom_wifi() {
+  apple_silicon && broadcom_wifi_device >/dev/null
+}
+
+# Why apple_broadcom_wifi said no, and where to go instead.
+no_apple_broadcom_say() {
+  case "$(broadcom_wifi_device)" in
+    0x43a0)
+      printf '%s' "This computer's Wi-Fi is a Broadcom BCM4360, which Omdrop's own driver cannot drive: it runs only on Apple Silicon Macs. Install omdrop-bcm4360 for it (https://github.com/bydash-xyz/omdrop-bcm4360)."
+      ;;
+    '')
+      printf '%s' "This computer has no Apple Broadcom Wi-Fi, which Omdrop's own driver needs: it runs only on Apple Silicon Macs, not in a virtual machine. Other Wi-Fi cards need a different radio backend (docs/radio-backend.md)."
+      ;;
+    *)
+      printf '%s' "This computer's Broadcom Wi-Fi is not one Omdrop can drive: Omdrop's own driver runs only on Apple Silicon Macs, and omdrop-bcm4360 only on the BCM4360. A USB Wi-Fi adapter that Owly supports can work instead, with omdrop-owl (docs/radio-backend.md)."
+      ;;
+  esac
 }
 
 # The radio half is a separate package: omdrop-awdl for Apple's Broadcom Wi-Fi,
@@ -959,6 +1035,12 @@ PROBE_TIMEOUT=${OMDROP_PROBE_TIMEOUT:-5}
 # advertiser follow docs/identity-contract.md. Features newer than this are
 # found by asking the sender (`--help`), not by version.
 BACKEND_CONTRACT_MIN=0.7.0
+# The first omdrop-awdl whose sender cleans peer names itself (clean_name in
+# airdrop-send.py: no controls, line or paragraph separators, bidi or
+# zero-width characters, at most 255 bytes). Its names cannot hold a line
+# break, so each line it prints is one peer, and `peers --stream` can pass a
+# row on as it arrives. Any other sender's rows wait for the whole lookup.
+NAMES_CLEAN_VERSION=0.10.1
 # Item IDs the plugin reports itself, and the panel acts on. A backend's own
 # item under one of these names is passed on as backend-<id>, so its sentence
 # still shows but no button offers a fix that cannot fix it.
@@ -1032,6 +1114,17 @@ backend_contract_say() {
   printf '%s' "The installed radio backend ($(probe_field backend)) follows helper contract ${contract:-none}, older than the $BACKEND_CONTRACT_MIN this version of Omdrop needs. Update its package."
 }
 
+# Whether the sender keeps every peer on one line of its own: omdrop-awdl at
+# NAMES_CLEAN_VERSION or newer, by its probe. No probe, a hung one, another
+# backend, or an older version all count as no.
+sender_names_clean() {
+  radio_probe || return 1
+  [[ "$(probe_field backend)" == awdl ]] || return 1
+  local version
+  version=$(probe_field version)
+  [[ -n "$version" ]] && version_ge "$version" "$NAMES_CLEAN_VERSION"
+}
+
 # For messages that ask for a newer or missing radio helper: what provides
 # it, and how to update it. `omdrop install-driver` builds omdrop-awdl; a
 # backend that probes is a package of its own, which that command leaves alone.
@@ -1072,7 +1165,7 @@ prereqs_missing() {
   fi
   # First, and alone: nothing else on this list can be fixed on this machine.
   if ! apple_broadcom_wifi; then
-    printf 'hardware\t%s\n' "This computer has no Apple Broadcom Wi-Fi, which Omdrop's own driver needs: it runs only on Apple Silicon Macs, not in a virtual machine. Other Wi-Fi cards need a different radio backend (docs/radio-backend.md)."
+    printf 'hardware\t%s\n' "$(no_apple_broadcom_say)"
     return 0
   fi
   receiver_libs_installed \
@@ -1260,12 +1353,12 @@ DRIVER_PKG=brcmfmac-awdl-dkms
 # checkout below is detached at this SHA and the build only runs if it
 # succeeded. Bump it, in the same commit, whenever the plugin needs a newer
 # driver: the full 40 characters, because a short SHA is not a pin.
-DRIVER_COMMIT=e7891ab56957dde46f134c1991e4e4717f94d2e4
+DRIVER_COMMIT=59090897cc36ba16cb884efd64db15115b7a0320
 # The package version that commit builds, with its pkgrel. install-driver
 # rebuilds any older installed driver: a fix inside the helper, such as 0.5.1's,
 # changes nothing a feature probe could see, and a packaging fix such as
 # 0.6.3-2's (the kernel headers became a dependency) changes only the pkgrel.
-DRIVER_VERSION=0.10.0
+DRIVER_VERSION=0.11.0
 # The first driver whose sender, send-to-peer and advertiser follow
 # docs/identity-contract.md. Moving the identity into 1Password needs it.
 DRIVER_IDENTITY_VERSION=0.7.0
@@ -1286,8 +1379,7 @@ cmd_install_driver() {
     echo "The driver and the Python library the receiver needs are both installed and current. Nothing to do."
     return 0
   fi
-  apple_broadcom_wifi \
-    || die "This computer has no Apple Broadcom Wi-Fi, which Omdrop's own driver needs: it runs only on Apple Silicon Macs, not in a virtual machine. Other Wi-Fi cards need a different radio backend (docs/radio-backend.md)."
+  apple_broadcom_wifi || die "$(no_apple_broadcom_say)"
   # Into the cache directory, not a temp dir. Three reasons: someone who has
   # just installed a kernel module as root should still have the source they
   # built afterwards, /tmp is tmpfs on this hardware so the clone and the built
@@ -1321,10 +1413,15 @@ sudo pacman -S --needed --asdeps $RECEIVER_PKGS"
   # not refresh them: -Sy on its own is how partial upgrades happen, and a user
   # who asked to install AirDrop did not ask to move their system's package
   # state. A database that predates the package simply takes the build path.
+  # So does one whose package is older than DRIVER_VERSION: a stale database
+  # must not install a driver older than the pin, which may lack a fix the pin
+  # carries, so only a version pacman reports as at least the pin is used.
   # An installed driver older than this plugin needs is rebuilt from the pin
   # too: that is the upgrade the "needs a newer driver" messages point at.
   if [[ ! -x "$DISCOVERABLE" ]] || ! driver_current; then
-    if pacman -Si "$DRIVER_PKG" >/dev/null 2>&1; then
+    local repo
+    repo=$(LC_ALL=C pacman -Si "$DRIVER_PKG" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1)
+    if [[ -n "$repo" ]] && version_ge "$repo" "$DRIVER_VERSION"; then
       build="$build
 sudo pacman -S --needed --noconfirm $DRIVER_PKG"
     else
@@ -1336,7 +1433,7 @@ else
   git clone --quiet $DRIVER_REPO '$src'
 fi
 echo 'Building driver commit $DRIVER_COMMIT'
-git -C '$src' checkout --detach e7891ab56957dde46f134c1991e4e4717f94d2e4 && makepkg --dir '$src' -si"
+git -C '$src' checkout --detach 59090897cc36ba16cb884efd64db15115b7a0320 && makepkg --dir '$src' -si"
     fi
   fi
 
@@ -1435,12 +1532,21 @@ core_wanted() {
   printf '%s-%s' "$ver" "$rel"
 }
 
-# Offered where it has been tested live: Apple's Broadcom Wi-Fi, with
-# omdrop-awdl's helper or its hooks, on hardware that backend says it can
-# drive. Other backends follow once core has run on them (issue #73).
+# Offered where the backend runs core: Apple's Broadcom Wi-Fi, with
+# omdrop-awdl's helper or its hooks, and omdrop-owl from 0.4.0, which ships
+# core's hooks (Owly, issue #73). Only on hardware the backend says it can
+# drive. An omdrop-owl without hooks would hand core no commands, so core is
+# not offered beside it.
+core_backend_ok() {
+  case "$(probe_field backend)" in
+    awdl) return 0 ;;
+    owl) [[ -x "$OMDROP_HOOKS/probe" ]] ;;
+    *) return 1 ;;
+  esac
+}
 core_supported() {
   if radio_probe; then
-    [[ "$(probe_field backend)" == awdl && "$(probe_field hardware)" != false ]]
+    core_backend_ok && [[ "$(probe_field hardware)" != false ]]
   else
     apple_broadcom_wifi
   fi
@@ -1516,13 +1622,17 @@ cmd_install_core() {
     || die "This copy of the plugin has no core/ to build omdrop-core from."
   if radio_probe; then
     radio_probe_hung && die "$(radio_probe_hung_say)"
-    [[ "$(probe_field backend)" == awdl ]] \
-      || die "omdrop-core has not been tested with the $(probe_field backend) radio backend yet. Until it has, it is installed only on Apple Broadcom Wi-Fi."
+    if [[ "$(probe_field backend)" == owl ]]; then
+      [[ -x "$OMDROP_HOOKS/probe" ]] \
+        || die "This omdrop-owl has no hooks for omdrop-core, so omdrop-core would get no commands. Update the omdrop-owl package to 0.4.0 or later first."
+    elif [[ "$(probe_field backend)" != awdl ]]; then
+      die "omdrop-core has not been tested with the $(probe_field backend) radio backend yet. Until it has, it is installed only with omdrop-awdl and omdrop-owl."
+    fi
     [[ "$(probe_field hardware)" != false ]] \
       || die "This computer's Wi-Fi is not one the installed radio backend ($(probe_field backend)) can drive, so omdrop-core is not installed here."
   else
     apple_broadcom_wifi \
-      || die "This computer has no Apple Broadcom Wi-Fi. omdrop-core has been tested only there so far, so it is not installed here."
+      || die "This computer has no Apple Broadcom Wi-Fi and no radio backend that runs omdrop-core, so it is not installed here."
   fi
   # Core's package puts nothing on PATH, and a core older than 0.1.3 was
   # /usr/bin/omdrop, which this install removes. Link the plugin's command
@@ -1535,7 +1645,7 @@ cmd_install_core() {
   fi
   if have=$(pacman -Q "$CORE_PKG" 2>/dev/null); then
     have=${have##* }
-    if (( $(vercmp "$have" "$want") >= 0 )); then
+    if version_ge "$have" "$want"; then
       echo "omdrop-core $have is installed and current. Nothing to do."
       return 0
     fi
@@ -1544,7 +1654,7 @@ cmd_install_core() {
   receiving && die "Omdrop is receiving. Turn it off first (omdrop off), then run omdrop install-core again."
 
   repo=$(pacman -Si "$CORE_PKG" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1)
-  if [[ -n "$repo" ]] && (( $(vercmp "$repo" "$want") >= 0 )); then
+  if [[ -n "$repo" ]] && version_ge "$repo" "$want"; then
     build="set -e
 sudo pacman -S --needed $CORE_PKG"
   else
@@ -2000,7 +2110,7 @@ driver_current() {
   local installed
   installed=$(pacman -Q "$DRIVER_PKG" 2>/dev/null) || return 1
   installed=${installed##* }
-  (( $(vercmp "$installed" "$DRIVER_VERSION") >= 0 ))
+  version_ge "$installed" "$DRIVER_VERSION"
 }
 
 # What a send is of, in a few words: the file's name, or how many there are.
@@ -2075,12 +2185,19 @@ find_by_name() {
     # child that closes its output but stays alive. Its session also contains
     # probes and Bluetooth advertising, so cancellation stops them together.
     # The two-second grace matches stop_group; neither wait can run forever.
+    # peer_rows cleans the names and refuses a forged row (exit 65), so every
+    # line read below, and every name printed from it, is already clean.
     exec {fd}< <(exec setsid timeout --kill-after=2 "$left" bash -c '
       sender=$1
       flags=()
       "$sender" --help 2>&1 | grep -- "--stream" >/dev/null && flags=(--stream)
-      exec "$sender" --list --names "${flags[@]}"
-    ' bash "$SENDER" 2>&1)
+      # Waits for the pipeline through a TERM, as the sender alone did when it
+      # was exec-ed here: timeout KILLs only while its child is alive, and a
+      # sender that outlives TERM must still get that KILL.
+      trap : TERM
+      set -o pipefail
+      "$sender" --list --names "${flags[@]}" 2>&1 | python3 -c "$2" --text
+    ' bash "$SENDER" "$PEER_ROWS_PY" 2>&1)
     pid=$!
     while :; do
       left=$(( deadline - SECONDS ))
@@ -2524,15 +2641,22 @@ cmd_peers() {
   if (( ${#names[@]} )) && ! "$SENDER" --help 2>&1 | grep -q -- '--names'; then
     die "Looking up peer names needs a newer $(radio_pkg). $(radio_update)"
   fi
-  # --stream: one JSON object per peer on its own line, written the moment
-  # that peer answers, so the panel shows a name seconds after it arrives
-  # rather than when the whole lookup ends. The lookup still runs as its own
-  # process group, so stopping this command stops the sender and its advert.
-  # A driver too old for --stream gives the same lines, all at the end.
+  # --stream: one JSON object per peer on its own line, so the panel shows a
+  # name seconds after it arrives rather than when the whole lookup ends. The
+  # lookup still runs as its own process group, so stopping this command
+  # stops the sender and its advert. A driver too old for --stream gives the
+  # same lines, all at the end.
+  #
+  # A row is written the moment that peer answers only when the sender keeps
+  # each peer on one line (sender_names_clean). From any other sender, a name
+  # with a line break in it can forge a row that is only found out when its
+  # address comes round again, and by then the panel would have shown it; so
+  # the rows are held until the sender exits and all of them have passed.
   if (( stream )); then
-    local sflag=()
+    local sflag=() early=()
     "$SENDER" --help 2>&1 | grep -q -- '--stream' && sflag=(--stream)
-    peers_stream() { "$SENDER" --list "${names[@]}" "${wake[@]}" "${sflag[@]}" | peers_json --lines; }
+    sender_names_clean && early=(--early)
+    peers_stream() { "$SENDER" --list "${names[@]}" "${wake[@]}" "${sflag[@]}" | peer_rows --lines "${early[@]}"; }
     run_cancellable peers_stream
     return
   fi
@@ -2572,10 +2696,12 @@ cmd_peers() {
     # An empty room is still an answer the panel can draw: `[]` on stdout, and
     # the same exit status and sentence as the text form on stderr.
     if (( rc == 1 )); then printf '[]\n'
-    elif (( rc == 0 )); then printf '%s\n' "$out" | peers_json; return
-    else die "$out"
+    elif (( rc == 0 )); then printf '%s\n' "$out" | peer_rows --json || exit 1; return 0
+    else die "$(printf '%s\n' "$out" | peer_rows --text)"
     fi
   fi
+  # Whole, before any of it is printed: a forged row refuses the listing.
+  out=$(printf '%s\n' "$out" | peer_rows --text) || exit 1
   if (( rc == 1 )); then
     # The RADIO, not the receiver: the receiver can be up with no window open,
     # and it is the window that runs the peer watcher which fills this table.
@@ -2591,42 +2717,99 @@ cmd_peers() {
   return "$rc"
 }
 
-# The sender's listing as one JSON array, for the panel. Same pattern as
-# choose_peer: address, signal (or `?`), endpoint, then a name column that -n
-# fills. The placeholders a lookup prints for a peer that did not answer are
-# not names, so they become null rather than labels on the radar.
-peers_json() {
-  python3 -c '
+# The sender's listing, read the way choose_peer reads it: address, signal (or
+# `?`), endpoint, then a name column that -n fills. A name is whatever a
+# nearby device chose to call itself, so it is cleaned before anything prints
+# or matches it, by the rule omdrop-core's sender applies: no C0 or C1
+# controls, DEL, line or paragraph separators, bidi controls or zero-width
+# characters, at most 255 UTF-8 bytes, no surrounding whitespace. Lines end at
+# \n only, never at a \r, so the rows bash sees are the rows parsed here.
+#
+# Each whole line is cleaned before its shape is judged: a forged row behind
+# an escape or an invisible character would otherwise pass here as some other
+# line, and become a row once cleaned. A line that still is not a row but
+# holds " dBm" is printed indented, so nothing reading the output further on
+# can take it for one.
+#
+# One lookup lists each address once. An address listed twice means a name
+# held a line break that the sender passed on, and the text after it posed as
+# a row of its own: possibly another device's address with a name of the
+# sender's choosing. There is no telling the forged row from the real one, so
+# the listing is refused: a message on stderr and exit 65, with nothing
+# further printed.
+#
+#   --text   the listing, cleaned; other lines kept, cleaned the same way
+#   --json   one JSON array, for `peers --json`
+#   --lines  one JSON object per row, for the panel's stream: all of them once
+#            the lookup has ended and none was forged, or, with --early, each
+#            as it arrives (for a sender that keeps each peer on one line)
+# The placeholders a lookup prints for a peer that did not answer are not
+# names, so they become null rather than labels on the radar.
+PEER_ROWS_PY='
 import json, re, sys
-row = re.compile(r"^((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\s+(-?\d+|\?) dBm\s+\S+\s*(.*)$")
-lines = sys.argv[1:] == ["--lines"]
-peers = []
+mode = sys.argv[1]
+early = sys.argv[2:] == ["--early"]
+row = re.compile(r"((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\s+(-?[0-9]+|\?) dBm\s+\S+\s*")
+unsafe = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
+# Unicode White_Space, as omdrop-core trims it.
+space = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
+
+def clean(name):
+    name = unsafe.sub("", name).encode()[:255].decode("utf-8", "ignore")
+    return name.strip(space)
+
+seen, peers, forged = set(), [], False
 # readline, not iteration: each line is passed on as soon as it arrives.
-for line in iter(sys.stdin.readline, ""):
-    m = row.match(line.rstrip("\n"))
-    if not m:
+for raw in iter(sys.stdin.buffer.readline, b""):
+    if forged:
         continue
-    name = m.group(3).strip()
+    line = unsafe.sub("", (raw[:-1] if raw.endswith(b"\n") else raw).decode("utf-8", "replace"))
+    m = row.match(line)
+    if not m:
+        if mode == "--text":
+            print("  " + line if " dBm" in line else line, flush=True)
+        continue
+    if m.group(1) in seen:
+        # Read to the end, so the lookup finishes as it would have.
+        print(f"{m.group(1)} was listed twice in one lookup: a nearby device sent a name with a "
+              "line break in it, which can pass one device off as another. Nothing from this "
+              "lookup was used. Look again in a moment.", file=sys.stderr, flush=True)
+        forged = True
+        continue
+    seen.add(m.group(1))
+    name = clean(line[m.end():])
+    if mode == "--text":
+        head = line[:m.end()]
+        print(head + name if name else head.rstrip(space), flush=True)
+        continue
     peer = {
         "mac": m.group(1),
         "rssi": None if m.group(2) == "?" else int(m.group(2)),
         "name": None if name in ("", "(no response)", "(anonymous)") else name,
     }
-    if lines:
+    if mode == "--lines" and early:
         print(json.dumps(peer), flush=True)
     else:
         peers.append(peer)
-if not lines:
-    print(json.dumps(peers))' "$@"
-}
+if forged:
+    sys.exit(65)
+if mode == "--json":
+    print(json.dumps(peers))
+elif mode == "--lines":
+    for peer in peers:
+        print(json.dumps(peer), flush=True)
+'
+peer_rows() { python3 -c "$PEER_ROWS_PY" "$@"; }
 
 # The unit is hardened with ProtectHome=read-only, so the download folder has
 # to be named in ReadWritePaths or the receiver cannot write there. Rather than
 # drop the hardening, keep the unit honest and write a drop-in naming exactly
 # the folder in use -- the unit's own header asks for this.
 # Follow the receiver's own log rather than the folder: it names the files it
-# stored, which is the path we need, and it cannot be fooled by an
-# unrelated download landing in the same directory.
+# stored, and an unrelated download landing there cannot fool it. Only the
+# receiver's own two records count, matched whole, and only names that are
+# regular files directly inside the download folder are acted on: a sender's
+# text can reach the log, and must never point this at anything else.
 cmd_watch() {
   local once=0
   while (( $# )); do
@@ -2639,40 +2822,28 @@ cmd_watch() {
     esac
   done
   local dir; dir=$(effective_dir)
+  # Handlers run here when systemd-run fails, across every record of an
+  # upload the receiver split: a one-file window waits for all of them.
+  local inline=()
   echo "omdrop watch: following $UNIT, saving into $dir"
-  journalctl --user -u "$UNIT" -f -n 0 -o cat 2>/dev/null | while IFS= read -r line; do
-    local files=()
-    case "$line" in
-      *"upload "*": stored "*)
-        local rest=${line#*: stored }
-        IFS=',' read -ra files <<< "$rest" ;;
-      *"link stored as "*)
-        local rest=${line#*link stored as }
-        files=("${rest%% -> *}") ;;
-      *) continue ;;
-    esac
-    local inline=()
-    for f in "${files[@]}"; do
-      f="${f#"${f%%[![:space:]]*}"}"      # trim
-      f="${f%"${f##*[![:space:]]}"}"
-      [[ -n "$f" ]] || continue
-      [[ "$f" == /* ]] || f="$dir/$f"
-      if [[ ! -e "$f" ]]; then
-        echo "omdrop watch: receiver named '$f' but it is not there" >&2
-        continue
-      fi
+  journalctl --user -u "$UNIT" -f -n 0 -o cat 2>/dev/null | arrival_names "$dir" \
+    | while IFS=/ read -r -a fields; do
+    local state=${fields[0]-} names=("${fields[@]:1}") name f
+    for name in "${names[@]}"; do
+      f="${dir%/}/$name"
       echo "omdrop watch: announcing $f"
       # In its own transient unit, like `off` below: stopping this service
       # (`off`, or a one-file window closing right after this) kills its whole
       # cgroup, and a notification still decoding its preview would be lost.
       # systemd-run returns once the unit has started. Without it, handle runs
-      # here, and a one-file window waits for it before closing.
-      if ! systemd-run --user --quiet --collect "$SELF" handle "$f" >/dev/null 2>&1; then
+      # here, and a one-file window waits for it before closing. MemoryMax
+      # bounds what decoding a sender's photo for its preview can take.
+      if ! systemd-run --user --quiet --collect -p MemoryMax=512M "$SELF" handle "$f" >/dev/null 2>&1; then
         "$SELF" handle "$f" &
-        inline+=("$!")
+        (( once )) && inline+=("$!")
       fi
     done
-    if (( once )) && (( ${#files[@]} )); then
+    if (( once )) && [[ "$state" == done ]]; then
       (( ${#inline[@]} )) && wait "${inline[@]}"
       # In its OWN transient unit, not in this process. `off` calls
       # cancel_window, which stops omdrop-watch.service -- this service -- and
@@ -2686,6 +2857,104 @@ cmd_watch() {
       return 0
     fi
   done
+}
+
+# The files one of the receiver's records says it stored, read off its log on
+# stdin, by the rules omdrop-core's links.rs applies (arrivals, arrived_file).
+# A record is the receiver's own `%(asctime)s INFO root: ` prefix, then one of
+#   upload TID: stored NAME          an upload of one file (or none: no NAME)
+#   upload TID (K/N): stored NAME    file K of an upload of N, K = 1..N
+#   link stored as NAME.url -> http(s)://...
+# and anything else is not one, however much of it matches. Everything after
+# `: stored ` is one name, whatever it holds: names are never split, since a
+# name may itself hold ", ", and splitting one could name a different file
+# that happens to exist. ` (K/N)` sits where no file name can. A name counts
+# only if it is a plain file name -- no slash, no leading dot, no control
+# character -- naming a regular file directly in the download folder $1, by
+# lstat, so a symlink planted there is not followed.
+#
+# Prints a line per record that named a file or ended a transfer: `more` or
+# `done`, then the record's file name, if any, joined by `/`, which no name
+# can hold. `done` marks the last record of a transfer that named a file in
+# any of its records: the plain form, a link, or K = N. A name that is not a
+# file is reported on stderr.
+arrival_names() {
+  python3 -c '
+import os, re, signal, stat, sys
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+folder = sys.argv[1]
+prefix = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} INFO root: ")
+upload = re.compile(r"([A-Za-z0-9._-]{1,64})(?: \(([1-9][0-9]*)/([1-9][0-9]*)\))?")
+# Unicode White_Space, which is what Rust calls whitespace.
+space = set("\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000")
+space.update(map(chr, range(0x2000, 0x200B)))
+
+def control(c):
+    return c < "\x20" or "\x7f" <= c <= "\x9f"
+
+def arrivals(line):
+    """(transfer, whether this record is its last, its name or ""), or None."""
+    m = prefix.match(line)
+    if not m:
+        return None
+    msg = line[m.end():]
+    if msg.startswith("upload "):
+        head, sep, name = msg[len("upload "):].partition(": stored ")
+        u = upload.fullmatch(head)
+        if not sep or not u:
+            return None
+        if u.group(2) is None:
+            return u.group(1), True, name
+        k, n = int(u.group(2)), int(u.group(3))
+        if k > n or n > 512:
+            return None
+        return u.group(1), k == n, name
+    if not msg.startswith("link stored as "):
+        return None
+    name, sep, url = msg[len("link stored as "):].partition(" -> ")
+    if not sep or len(name) <= 4 or not name.endswith(".url") or " " in name or "/" in name:
+        return None
+    for scheme in ("https://", "http://"):
+        if url.startswith(scheme):
+            rest = url[len(scheme):]
+            break
+    else:
+        return None
+    if not rest or any(c in space for c in rest):
+        return None
+    return None, True, name
+
+def arrived(name):
+    if not name or "/" in name or name.startswith(".") or any(map(control, name)):
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(os.path.join(folder, name)).st_mode)
+    except OSError:
+        return False
+
+# Transfers whose earlier records named a file, until their last record.
+announced = set()
+for raw in iter(sys.stdin.buffer.readline, b""):
+    try:
+        line = raw[:-1].decode() if raw.endswith(b"\n") else raw.decode()
+    except UnicodeDecodeError:
+        continue
+    record = arrivals(line)
+    if record is None:
+        continue
+    tid, last, name = record
+    found = arrived(name)
+    if name and not found:
+        print(f"omdrop watch: receiver named \x27{name}\x27, which is not a file in {folder}; ignored",
+              file=sys.stderr, flush=True)
+    done = last and (found or tid in announced)
+    if tid is not None:
+        if last:
+            announced.discard(tid)
+        elif found:
+            announced.add(tid)
+    if found or done:
+        print("/".join(["done" if done else "more"] + ([name] if found else [])), flush=True)' "$1"
 }
 
 # The URL inside an Apple .webloc or a Windows .url shortcut, unchecked. Both
@@ -2800,6 +3069,30 @@ PREVIEW_KEEP=10
 PREVIEW_SIZE=512
 PREVIEW_TIMEOUT=${OMDROP_PREVIEW_TIMEOUT:-10}
 
+# Run "$@" holding the per-user decode lock. Every arrival gets its own
+# `handle`, so a burst of photos from a nearby sender would otherwise decode
+# all at once, each at full size in RAM. omdrop-core takes the same lock file,
+# so the two never decode together either. Each decode is bounded by its own
+# timeout, so waiting for the lock is bounded too.
+DECODE_LOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omdrop/decode.lock"
+with_decode_lock() {
+  (umask 077 && mkdir -p -- "$(dirname "$DECODE_LOCK")") || return 1
+  (
+    umask 077
+    exec 9>>"$DECODE_LOCK" && flock 9 || exit 1
+    "$@"
+  )
+}
+
+# Decode $1 into the preview $2 and shrink it: what heic_preview does under
+# the decode lock.
+decode_preview() {
+  timeout -k 1 "$PREVIEW_TIMEOUT" heif-convert -q 80 "$1" "$2" >/dev/null 2>&1 \
+    && [[ -s "$2" ]] || return 1
+  shrink_preview "$2"
+  return 0
+}
+
 # A small JPEG preview for formats the notification daemon cannot decode (HEIC
 # from an iPhone). Prints the path of the preview, or nothing when none is
 # possible; a failed or timed-out decode only costs the toast its thumbnail.
@@ -2813,9 +3106,7 @@ heic_preview() {
   # the only name pruning looks at -- once it is complete.
   work=$(mktemp --suffix=.jpg "$PREVIEW_DIR/working.XXXXXX") || return 0
   final="$PREVIEW_DIR/preview.${work#"$PREVIEW_DIR/working."}"
-  if timeout -k 1 "$PREVIEW_TIMEOUT" heif-convert -q 80 "$f" "$work" >/dev/null 2>&1 \
-     && [[ -s "$work" ]]; then
-    shrink_preview "$work"
+  if with_decode_lock decode_preview "$f" "$work"; then
     # Pruning goes by when a preview was finished. A shrink that failed or
     # timed out leaves the decode's older time, and the newer previews of a
     # burst would prune this one before its toast could show it.
@@ -2869,7 +3160,7 @@ cmd_open_link() {
   else
     why="There is no web link in it."
   fi
-  omarchy-notification-send "Can't open $(basename "$f")" "$why" >/dev/null 2>&1 \
+  omarchy-notification-send "Can't open $(basename -- "$f")" "$why" >/dev/null 2>&1 \
     || echo "omdrop: can't open $f: $why" >&2
   return 1
 }
@@ -3127,7 +3418,7 @@ copy_to_clipboard() {
 # The file came from whoever was nearby, so the decode is time-limited:
 # 10 s. A 48 MP iPhone photo decodes in a second or two even on modest
 # hardware, so this never cuts off a real photo, but it bounds a hostile file
-# built to stall the handler.
+# built to stall the handler. It runs under the decode lock, one at a time.
 HEIF_TIMEOUT=10
 heif_to_jpeg() {
   local src=$1 base tmp
@@ -3135,13 +3426,24 @@ heif_to_jpeg() {
   base="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omdrop"
   (umask 077 && mkdir -p -- "$base") || return 1
   tmp=$(mktemp -d "$base/clip.XXXXXX") || return 1
-  if timeout -k 2 "$HEIF_TIMEOUT" heif-convert -q 90 "$src" "$tmp/clip.jpg" </dev/null >/dev/null 2>&1 \
+  if with_decode_lock timeout -k 2 "$HEIF_TIMEOUT" heif-convert -q 90 "$src" "$tmp/clip.jpg" </dev/null >/dev/null 2>&1 \
      && [[ -s "$tmp/clip.jpg" ]]; then
     printf '%s' "$tmp"
     return 0
   fi
   rm -rf -- "$tmp"
   return 1
+}
+
+# A received file's name, for a toast. omarchy-notification-send reads options
+# up to its headline and takes no `--`, so a name a sender chose, such as `-t`
+# or `--app-name=Omarchy`, would be read as an option instead of shown. A name
+# that starts with a dash is shown as ./NAME; every other name is unchanged.
+toast_name() {
+  local name=${1%/}
+  name=${name##*/}
+  [[ "$name" == -* ]] && name="./$name"
+  printf '%s' "$name"
 }
 
 act_notify() {
@@ -3167,9 +3469,9 @@ act_notify() {
   # the name of what landed appears, and the only thing to click to open it,
   # so it gets 8 s -- what a normal-urgency toast would get -- without
   # claiming the urgency of one.
-  local what="Saved to $(tildify "$(dirname "$f")")/"
-  command -v wl-copy >/dev/null 2>&1 && what="Copied to clipboard, saved to $(tildify "$(dirname "$f")")/"
-  omarchy-notification-send -t 8000 "$(basename "$f")" "$what (or click this)" \
+  local what="Saved to $(tildify "$(dirname -- "$f")")/"
+  command -v wl-copy >/dev/null 2>&1 && what="Copied to clipboard, saved to $(tildify "$(dirname -- "$f")")/"
+  omarchy-notification-send -t 8000 "$(toast_name "$f")" "$what (or click this)" \
     "${args[@]}" --exec "$SELF" act open "$f" >/dev/null \
     || echo "omdrop: notification failed for $f" >&2
 }
@@ -3337,6 +3639,41 @@ sender_id_valid() {
   (( ${#digits} >= 7 && ${#digits} <= 15 ))
 }
 
+# Add or remove known senders by the identity the receiver hashes
+# (contacts.normalize), so a removal revokes every line it would still match.
+senders_edit() {
+  PYTHONPATH="$PROJ/bin" python3 - "$@" <<'PY'
+import os, sys, tempfile
+from contacts import normalize
+op, path, *ids = sys.argv[1:]
+# Split where contacts.known_hashes() does (str.splitlines, so U+2028 too) and
+# write kept lines back byte for byte, separators included.
+with open(path, "rb") as fh:
+    lines = fh.read().decode(errors="surrogateescape").splitlines(keepends=True)
+key = lambda l: normalize(l.encode(errors="surrogateescape").decode(errors="replace"))
+if op == "add":
+    have = {key(l) for l in lines}
+    for i in ids:
+        if normalize(i) not in have:
+            have.add(normalize(i))
+            if lines and lines[-1] == lines[-1].splitlines()[0]:
+                lines[-1] += "\n"
+            lines.append(i.strip() + "\n")
+else:
+    drop = {normalize(i) for i in ids} - {None}
+    lines = [l for l in lines if key(l) not in drop]
+fd, tmp = tempfile.mkstemp(prefix=".known-senders.", dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, "wb") as fh:
+        fh.write("".join(lines).encode(errors="surrogateescape"))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except BaseException:
+    os.unlink(tmp)
+    raise
+PY
+}
+
 cmd_senders() {
   local f="$CONTACTS_DIR/known-senders"
   local sub=${1:-list}; shift || true
@@ -3358,17 +3695,12 @@ cmd_senders() {
           || die "\"$id\" is not an email address or a phone number. Use the email or phone number of their Apple ID."
       done
       mkdir -p "$CONTACTS_DIR"; touch "$f"
-      for id in "$@"; do
-        grep -qxF "$id" "$f" 2>/dev/null || printf '%s\n' "$id" >> "$f"
-      done
+      senders_edit add "$f" "$@" || die "could not write $f"
       printf 'Added. %s known now.\n' "$(sender_count)" ;;
     remove|rm)
       (( $# )) || die "usage: omdrop senders remove <email-or-phone> [...]"
       [[ -f "$f" ]] || die "no known-senders list yet"
-      local id tmp; tmp=$(mktemp)
-      cp "$f" "$tmp"
-      for id in "$@"; do grep -vxF "$id" "$tmp" > "$tmp.n" && mv "$tmp.n" "$tmp"; done
-      mv "$tmp" "$f"
+      senders_edit remove "$f" "$@" || die "could not write $f"
       printf 'Removed. %s known now.\n' "$(sender_count)" ;;
     *) die "usage: omdrop senders [list|add <id>|remove <id>]" ;;
   esac
@@ -3404,6 +3736,7 @@ systemctl --user status $UNIT"
 # has used systemctl reaches for start/stop, and someone who has used a peer
 # tool reaches for list. Accepting the near-miss costs one word here and saves
 # a person re-reading the help to learn a synonym we could simply have taken.
+changes_panel "${1:-}" && trap panel_refresh EXIT
 case "${1:-status}" in
   on|start)   shift; cmd_on "$@" ;;
   off|stop)   shift; cmd_off "$@" ;;

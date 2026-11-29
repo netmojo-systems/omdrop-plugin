@@ -1,10 +1,12 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "EveryBar.js" as EveryBar
 
 // omdrop -- receive files from nearby Apple devices.
 //
@@ -31,50 +33,362 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // One of the Everyone / Contacts Only tabs. The chosen one is lit; the
-  // other stays dark until hovered, when it brightens to say it can be clicked.
-  component AudienceTab: Item {
-    id: tab
-    property string glyph
-    property string label
-    property bool selected
-    signal chosen()
+  component RadarMark: Item {
+    id: mark
+    property color color: root.foreground
+    property bool turning: false
+    property real bearing: 48
+    readonly property real unit: width / 28
+    readonly property real reach: 13 * unit
 
-    implicitWidth: tabRow.implicitWidth
-    implicitHeight: tabRow.implicitHeight
+    implicitWidth: Style.font.display
+    implicitHeight: implicitWidth
 
-    readonly property bool hovered: tabMouse.containsMouse && !selected
-    readonly property color tint: selected ? root.foreground
-                                  : hovered ? Qt.darker(root.foreground, 1.4)
-                                  : Qt.darker(root.foreground, 2.0)
+    NumberAnimation on bearing {
+      running: mark.turning && !Style.reduceMotion
+      from: 48
+      to: 408
+      duration: 1400
+      loops: Animation.Infinite
+      onRunningChanged: if (!running) mark.bearing = 48
+    }
 
-    Row {
-      id: tabRow
-      spacing: Style.space(6)
-      Text {
-        text: tab.glyph
-        color: tab.tint
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        anchors.verticalCenter: parent.verticalCenter
-      }
-      Text {
-        text: tab.label
-        color: tab.tint
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        font.bold: true
-        font.letterSpacing: 1.2
-        anchors.verticalCenter: parent.verticalCenter
+    Rectangle {
+      anchors.centerIn: parent
+      width: mark.reach * 2
+      height: width
+      radius: width / 2
+      color: "transparent"
+      border.width: 2 * mark.unit
+      border.color: mark.color
+      antialiasing: true
+    }
+
+    Item {
+      anchors.fill: parent
+      rotation: mark.bearing
+
+      Shape {
+        anchors.fill: parent
+        preferredRendererType: Shape.CurveRenderer
+        ShapePath {
+          strokeWidth: 0
+          strokeColor: "transparent"
+          fillGradient: ConicalGradient {
+            centerX: mark.width / 2
+            centerY: mark.height / 2
+            angle: 90
+            GradientStop { position: 0; color: Qt.rgba(mark.color.r, mark.color.g, mark.color.b, 0.85) }
+            GradientStop { position: 130 / 360; color: Qt.rgba(mark.color.r, mark.color.g, mark.color.b, 0) }
+            GradientStop { position: 1; color: Qt.rgba(mark.color.r, mark.color.g, mark.color.b, 0) }
+          }
+          startX: mark.width / 2
+          startY: mark.height / 2 - mark.reach
+          PathArc { x: mark.width / 2; y: mark.height / 2 + mark.reach; radiusX: mark.reach; radiusY: mark.reach }
+          PathArc { x: mark.width / 2; y: mark.height / 2 - mark.reach; radiusX: mark.reach; radiusY: mark.reach }
+        }
       }
     }
 
+    Rectangle {
+      width: 2 * mark.unit
+      height: mark.reach - mark.unit
+      color: mark.color
+      x: mark.width / 2 - width / 2
+      y: mark.height / 2 - height
+      transformOrigin: Item.Bottom
+      rotation: mark.bearing
+      antialiasing: true
+    }
+  }
+
+  readonly property real rowInset: Style.space(10)
+  readonly property real textColumn: rowInset + Style.font.display + Style.space(14)
+  readonly property real settingInset: textColumn + Style.space(64)
+  readonly property color note: Qt.darker(foreground, 1.22)
+  property bool windowOpen: false
+  property bool settingsOpen: false
+  property string cursorTarget: ""
+  property var received: []
+  property real seenUntil: -1
+  property real shownSince: -1
+  property bool receivedOpen: false
+  property bool receivedAgain: false
+  readonly property real latestArrival: received.reduce(function(latest, a) { return Math.max(latest, a.time) }, 0)
+  readonly property bool unseen: seenUntil >= 0 && latestArrival > seenUntil
+  readonly property int newCount: shownSince < 0 ? 0 : received.filter(function(a) { return a.time > shownSince }).length
+
+  function refreshReceived() {
+    if (receivedProc.running) receivedAgain = true
+    else receivedProc.running = true
+  }
+
+  function fileUrl(path) {
+    return "file://" + path.split("/").map(encodeURIComponent).join("/")
+  }
+
+  function thumbnailOf(arrival) {
+    return arrival.preview ? fileUrl(arrival.preview) : ""
+  }
+
+  function openReceived(path) {
+    if (openReceivedProc.running) return
+    openReceivedProc.command = [root.cli, "act", "open", path]
+    openReceivedProc.running = true
+  }
+
+  Process {
+    id: receivedProc
+    command: [root.cli, "received", "--json"]
+    onExited: if (root.receivedAgain) {
+      root.receivedAgain = false
+      running = true
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var list = []
+        try { list = JSON.parse(text) } catch (e) {}
+        root.received = Array.isArray(list) ? list : []
+        if (root.opened || root.seenUntil < 0) EveryBar.markSeenUntil(root.latestArrival)
+      }
+    }
+  }
+
+  Process { id: openReceivedProc }
+
+  Component.onCompleted: {
+    seenUntil = EveryBar.join(root)
+    refreshReceived()
+  }
+  Component.onDestruction: EveryBar.leave(root)
+
+  readonly property var cursorTargets: {
+    if (!usable) return []
+    var targets = ["header", "send"]
+    if (radarOpen)
+      for (var i = 0; i < peerRows.count; i++) targets.push("peer:" + peerRows.get(i).mac)
+    if (received.length > 0) targets.push("received")
+    if (receivedOpen)
+      for (var r = 0; r < received.length; r++) targets.push("received:" + received[r].path)
+    targets.push("window")
+    if (windowOpen) targets.push("slider")
+    targets.push("audience")
+    if (sendersOpen) {
+      targets.push("everyone", "contacts")
+      if (audience === "contacts") {
+        for (var j = 0; j < senderList.length; j++) targets.push("sender:" + senderList[j])
+        targets.push("senderField")
+      }
+    }
+    targets.push("settings")
+    if (settingsOpen) targets.push("name", "folder")
+    return targets
+  }
+
+  function rowHolding(key) {
+    if (key.indexOf("peer:") === 0) return "send"
+    if (key === "slider") return "window"
+    if (key.indexOf("sender:") === 0 || key === "senderField" || key === "everyone" || key === "contacts") return "audience"
+    if (key === "name" || key === "folder") return "settings"
+    if (key.indexOf("received:") === 0) return "received"
+    if (key === "received") return "window"
+    return ""
+  }
+
+  onCursorTargetsChanged: {
+    var target = cursorTarget
+    while (target !== "" && cursorTargets.indexOf(target) < 0) target = rowHolding(target)
+    cursorTarget = target
+  }
+
+  function hoverCursor(key, inside) {
+    if (keyCatcher.blocked) return
+    if (inside && cursorTargets.indexOf(key) >= 0) cursorTarget = key
+    else if (!inside && cursorTarget === key) cursorTarget = ""
+  }
+
+  function moveCursor(dy) {
+    var targets = cursorTargets
+    if (targets.length === 0) return
+    var index = targets.indexOf(cursorTarget)
+    var next = index < 0 ? (dy > 0 ? 0 : targets.length - 1) : Math.max(0, Math.min(targets.length - 1, index + dy))
+    cursorTarget = targets[next]
+  }
+
+  function stepWindow(dx) {
+    if (windowSlider.dragging) return
+    windowPicking = true
+    windowIndex = Math.max(0, Math.min(windowStops.length - 1, windowIndex + dx))
+    windowStepSettle.restart()
+  }
+
+  function activateCursor() {
+    var target = cursorTarget
+    if (target === "" || target === "header") toggleOmdrop()
+    else if (target === "send") openRadar()
+    else if (target === "received") receivedOpen = !receivedOpen
+    else if (target.indexOf("received:") === 0) openReceived(target.substring(9))
+    else if (target === "window") windowOpen = !windowOpen
+    else if (target === "audience") toggleSenders()
+    else if (target === "everyone" || target === "contacts") setAudience(target)
+    else if (target === "settings") settingsOpen = !settingsOpen
+    else if (target === "name") nameField.forceActiveFocus()
+    else if (target === "senderField") senderField.forceActiveFocus()
+    else if (target === "folder") pickDownloadDir()
+    else if (target.indexOf("peer:") === 0) sendTo(target.substring(5))
+  }
+
+  function deleteCursor() {
+    if (cursorTarget.indexOf("sender:") === 0) removeSender(cursorTarget.substring(7))
+  }
+
+  Timer {
+    id: windowStepSettle
+    interval: 600
+    onTriggered: {
+      root.windowPicking = false
+      root.rescheduleWindow()
+    }
+  }
+
+  component DisclosureRow: CursorSurface {
+    id: row
+    property string key
+    property string glyph
+    property string label
+    property string value
+    property color valueColor: root.note
+    property bool open: false
+    signal clicked()
+
+    hasCursor: root.cursorTarget === key
+    foreground: root.foreground
+    width: parent ? parent.width : 0
+    implicitHeight: Math.max(Style.space(32), rowLabel.implicitHeight + Style.spacing.rowPaddingX)
+
+    Text {
+      x: root.rowInset - Style.space(1.6)
+      width: Style.font.display
+      anchors.verticalCenter: parent.verticalCenter
+      horizontalAlignment: Text.AlignHCenter
+      text: row.glyph
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.icon
+    }
+
+    Text {
+      id: rowLabel
+      anchors.left: parent.left
+      anchors.leftMargin: root.textColumn
+      anchors.right: rowValue.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      text: row.label
+      textFormat: Text.PlainText
+      elide: Text.ElideRight
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.body
+    }
+
+    Text {
+      id: rowValue
+      anchors.right: rowChevron.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      text: row.value
+      textFormat: Text.PlainText
+      color: row.valueColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.body
+      Behavior on color { ColorAnimation { duration: Style.duration(200) } }
+    }
+
+    Text {
+      id: rowChevron
+      anchors.right: parent.right
+      anchors.rightMargin: root.rowInset - Style.space(2)
+      anchors.verticalCenter: parent.verticalCenter
+      text: "\uDB80\uDD42"
+      rotation: row.open ? 90 : 0
+      color: row.open || row.hasCursor ? root.foreground : root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.body
+      Behavior on rotation { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+    }
+
     MouseArea {
-      id: tabMouse
+      id: rowMouse
       anchors.fill: parent
       hoverEnabled: true
-      cursorShape: tab.selected ? Qt.ArrowCursor : Qt.PointingHandCursor
-      onClicked: tab.chosen()
+      cursorShape: Qt.PointingHandCursor
+      onContainsMouseChanged: root.hoverCursor(row.key, containsMouse)
+      onClicked: row.clicked()
+    }
+  }
+
+  component ChoiceRow: CursorSurface {
+    id: choice
+    property string key
+    property string label
+    property bool chosen: false
+    signal picked()
+
+    hasCursor: root.cursorTarget === key
+    foreground: root.foreground
+    width: parent ? parent.width : 0
+    implicitHeight: Style.space(30)
+
+    Text {
+      anchors.left: parent.left
+      anchors.leftMargin: root.textColumn
+      anchors.right: choiceMark.left
+      anchors.verticalCenter: parent.verticalCenter
+      text: choice.label
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.body
+    }
+
+    Text {
+      id: choiceMark
+      anchors.right: parent.right
+      anchors.rightMargin: root.rowInset
+      anchors.verticalCenter: parent.verticalCenter
+      text: choice.chosen ? "\uDB81\uDC3E" : "\uDB81\uDC3D"
+      color: choice.chosen ? Commons.Color.accent : root.note
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.iconLarge
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: choice.chosen ? Qt.ArrowCursor : Qt.PointingHandCursor
+      onContainsMouseChanged: root.hoverCursor(choice.key, containsMouse)
+      onClicked: choice.picked()
+    }
+  }
+
+  component Drawer: Item {
+    id: drawer
+    property bool open: false
+    property alias spacing: drawerColumn.spacing
+    property alias topPadding: drawerColumn.topPadding
+    property alias bottomPadding: drawerColumn.bottomPadding
+    default property alias content: drawerColumn.data
+
+    width: parent ? parent.width : 0
+    height: open ? drawerColumn.implicitHeight : 0
+    visible: height > 0
+    clip: true
+    Behavior on height { NumberAnimation { duration: Style.duration(260); easing.type: Easing.OutCubic } }
+
+    Column {
+      id: drawerColumn
+      width: parent.width
     }
   }
 
@@ -305,21 +619,37 @@ Panel {
   readonly property string windowValueText: {
     if (!countingDown) return windowStops[windowIndex].label
     var m = Math.floor(remaining / 60), sec = remaining % 60
-    return (m < 10 ? "0" : "") + m + ":" + (sec < 10 ? "0" : "") + sec
+    return m + ":" + (sec < 10 ? "0" : "") + sec + " left"
   }
 
-  readonly property string countdownText: {
+  readonly property string heroStatus: {
+    if (!usable) return "Not available"
     if (busy) {
-      if (busyElapsed < 4) return ""
+      if (busyElapsed < 4) return (turningOn ? "Turning on" : "Turning off") + busyDots
       var m = Math.floor(busyElapsed / 60), s2 = busyElapsed % 60
-      var phase = turningOn ? "WAKING THE RADIO" : "STOPPING"
-      return phase + " · " + m + ":" + (s2 < 10 ? "0" : "") + s2
+      return (turningOn ? "Waking the radio" : "Stopping") + " · " + m + ":" + (s2 < 10 ? "0" : "") + s2
     }
-    return ""
+    if (settling) return "Waking the radio" + busyDots
+    if (!receiving) return "Off"
+    if (visibility === 0) return "Not visible"
+    if (detailUrgent) return "Nobody can send"
+    return audience === "contacts" ? "Visible to contacts" : "Visible in AirDrop"
+  }
+
+  readonly property string heroNote: {
+    if (!usable) return detailText
+    if (lastError !== "") return lastError
+    if (reasonText !== "") return reasonText
+    if (busy || settling || !receiving) return ""
+    return visibility === 0 || detailUrgent ? detailText : ""
   }
 
   function toggleOmdrop() {
     if (busy || !usable) return
+    if (windowStepSettle.running) {
+      windowStepSettle.stop()
+      windowPicking = false
+    }
     turningOn = !receiving
     busy = true
     lastError = ""
@@ -450,15 +780,39 @@ Panel {
   //
   // Two listings run while the radar is open. The bare one is passive and
   // quick, so it is polled for the dots and their signal. The named one
-  // connects to every peer and takes half a minute, so it runs back to back:
-  // each lookup starts when the last one ends, and the names it finds are
-  // kept for the rest of the session, since a device answers only while its
-  // AirDrop is listening and would otherwise lose its label between lookups.
+  // connects to every peer and takes half a minute, holding a wake up the
+  // whole time, and the names it finds are kept for the rest of the session,
+  // since a device answers only while its AirDrop is listening and would
+  // otherwise lose its label between lookups.
+  //
+  // So lookups run back to back only while there is something to find: an
+  // empty listing, or a device with no name that has stayed silent through
+  // fewer than `namesTries` full lookups. With omdrop-awdl, a lookup over an
+  // empty listing holds the wake that brings phones in; omdrop-owl's exits at
+  // once, so there it waits out the guard below. A new device starts a lookup
+  // within a poll. A device's tries count for as long as the radar is open,
+  // even if it leaves and returns, and after `namesTries` full lookups in a
+  // row that learn no new name, new devices wait too: AWDL addresses rotate,
+  // and around other Apple devices fresh anonymous ones keep arriving (#89).
+  // Once nothing is left to find, or nothing is being found, a lookup runs
+  // once a minute, which keeps waking phones that arrive later and re-asks
+  // the silent ones. Each lookup spawns a sender per peer per attempt and a
+  // root helper every 2 s, so running them back to back for as long as the
+  // radar was open kept a full core busy (#70).
   property bool radarOpen: false
   property bool soundOn: true
   property var peers: []            // [{mac, rssi, name}] -- the last listing, names merged in
   property var peerNames: ({})      // mac -> name, everything learnt this session
   property bool namesResolved: false  // a name lookup has answered at least once
+  property var unanswered: ({})     // mac -> full lookups it stayed silent through, this radar
+  property int fruitless: 0         // full lookups in a row that learnt no new name
+  readonly property int namesTries: 2
+  readonly property int namesRetryMs: 250      // something is still to be found
+  readonly property int namesGuardMs: 10000    // the last lookup failed at once
+  readonly property int namesRecheckMs: 60000  // everyone has a name or stayed silent
+  readonly property bool namesWanted: peers.length === 0 || (fruitless < namesTries && peers.some(function(p) {
+    return p.name === "" && (unanswered[p.mac] || 0) < namesTries
+  }))
   property var flashedMacs: ({})    // rows that have had their arrival flash
   readonly property bool scanning: radarOpen && root.opened && receiving && visibility === 1
   // The line under the heading. Empty once there is a list to look at.
@@ -522,12 +876,20 @@ Panel {
   // per peer the moment it answers, so a name appears seconds after it
   // arrives rather than when the slowest peer gives up half a minute later,
   // and closing the panel mid-lookup keeps every name already reported.
+  // A name is whatever a nearby device calls itself: one is kept only for an
+  // address the current listing holds, so a lookup cannot fill peerNames
+  // with addresses nobody is listing, and only its first 255 characters.
   function learnName(p) {
-    if (!p || !p.mac || !p.name) return
-    if (peerNames[p.mac] !== p.name) {
+    if (!p || !p.mac || typeof p.name !== "string" || p.name === "") return
+    if (!peers.some(function(q) { return q.mac === p.mac })) return
+    var name = p.name.slice(0, 255)
+    // A cut inside a surrogate pair would leave half a character.
+    if (/[\uD800-\uDBFF]$/.test(name)) name = name.slice(0, -1)
+    if (peerNames[p.mac] !== name) {
       var known = Object.assign({}, peerNames)
-      known[p.mac] = p.name
+      known[p.mac] = name
       peerNames = known
+      namesProc.learnt = true
       mergePeers(peers)
     }
     namesResolved = true
@@ -615,8 +977,14 @@ Panel {
     sendersEditProc.command = [root.cli, "senders", "add", id]
     sendersEditProc.running = true
   }
+  property string removingSender: ""
   function removeSender(id) {
-    if (sendersEditProc.running) return
+    removingSender = id
+  }
+  function confirmRemoveSender() {
+    var id = removingSender
+    removingSender = ""
+    if (id === "" || sendersEditProc.running) return
     sendersEditProc.clearField = false
     sendersEditProc.command = [root.cli, "senders", "remove", id]
     sendersEditProc.running = true
@@ -634,33 +1002,86 @@ Panel {
     id: namesProc
     command: [root.cli, "peers", "--json", "-n", "--stream"]
     property double startedAt: 0
-    onStarted: startedAt = Date.now()
+    property bool learnt: false    // this lookup found a name we did not have
+    // The names known when this lookup started. The CLI passes rows on as
+    // devices answer only from a sender that keeps each name on one line, and
+    // otherwise holds them until the whole lookup has passed its check. As a
+    // second guard, should a row forged inside another device's name still
+    // reach learnName before the CLI sees the address twice and exits 65, the
+    // names this lookup taught are put back to these.
+    property var namesBefore: ({})
+    onStarted: { startedAt = Date.now(); learnt = false; namesBefore = root.peerNames }
     stdout: SplitParser {
       onRead: function(line) {
         try { root.learnName(JSON.parse(line)) } catch (e) {}
       }
     }
-    // A lookup that fails at once (no sender, the radio just went) would
-    // otherwise restart in a tight loop, so a quick exit waits before the next.
-    // A lookup that ran to its end has answered, names or not, so the
-    // "resolving" line goes.
-    onExited: {
-      namesAgain.interval = Date.now() - startedAt < 5000 ? 10000 : 250
-      if (Date.now() - startedAt >= 5000) root.namesResolved = true
+    property bool stopped: false   // we ended it, so it says nothing about the peers
+    onExited: function(code) {
+      if (code === 65) {
+        root.peerNames = namesBefore
+        root.peers = root.peers.map(function(p) {
+          return { mac: p.mac, rssi: p.rssi, name: namesBefore[p.mac] || "" }
+        })
+        learnt = false
+      }
+      if (stopped) {
+        stopped = false
+        if (root.scanning) root.lookUpNames(root.namesRetryMs)
+        return
+      }
+      if (!root.scanning) return
+      // A lookup that ran to its end has answered, names or not, so the
+      // "resolving" line goes, and every device still without a name has
+      // stayed silent through one more.
+      var full = Date.now() - startedAt >= 5000
+      if (full) {
+        root.namesResolved = true
+        var u = Object.assign({}, root.unanswered)
+        root.peers.forEach(function(p) { if (p.name === "") u[p.mac] = (u[p.mac] || 0) + 1 })
+        root.unanswered = u
+        root.fruitless = learnt ? 0 : root.fruitless + 1
+      }
+      // A lookup that fails at once (no sender, the radio just went) would
+      // otherwise restart in a tight loop, so a quick exit waits before the
+      // next. A quick exit with nothing left to find is everyone answering.
+      if (root.namesWanted) root.lookUpNames(full ? root.namesRetryMs : root.namesGuardMs)
+      else root.lookUpNames(root.namesRecheckMs)
     }
   }
 
   Timer {
     id: namesAgain
-    interval: 250
-    repeat: true
-    running: root.scanning && !namesProc.running
-    triggeredOnStart: true
-    onTriggered: if (!namesProc.running) namesProc.running = true
+    onTriggered: if (root.scanning && !namesProc.running) namesProc.running = true
+  }
+  function lookUpNames(ms) {
+    namesAgain.interval = ms
+    namesAgain.restart()
   }
 
-  // A radar that has been closed should not keep broadcasting.
-  onScanningChanged: if (!scanning && namesProc.running) namesProc.signal(15)
+  // A device with a name still to find starts a lookup now, unless the last
+  // one failed at once and is waiting out its guard.
+  onNamesWantedChanged: {
+    if (!namesWanted || !scanning || namesProc.running) return
+    if (namesAgain.running && namesAgain.interval === namesGuardMs) return
+    lookUpNames(namesRetryMs)
+  }
+
+  // A radar that has been closed should not keep broadcasting. One that opens
+  // again gives every silent device its tries again.
+  onScanningChanged: {
+    if (scanning) {
+      unanswered = ({})
+      fruitless = 0
+      lookUpNames(0)
+    } else {
+      namesAgain.stop()
+      if (namesProc.running) {
+        namesProc.stopped = true
+        namesProc.signal(15)
+      }
+    }
+  }
 
   Process { id: soundProc; onExited: root.refreshStatus() }
   function toggleSound() {
@@ -927,10 +1348,14 @@ Panel {
   }
 
   // The resync. Slower than the tick, and what notices a window that ended
-  // somewhere else -- an expiry we did not predict, or someone running
-  // `omdrop off` in a terminal.
+  // somewhere else -- an expiry we did not predict, or an `omdrop` command run
+  // in a terminal that did not reach the refresh call below. Every 3 s only
+  // while the open panel waits for the radio to come up, so it shows us
+  // visible soon after; otherwise every 10 s, since each poll is a few dozen
+  // processes and the panel's own commands ask for a fresh status when they
+  // finish.
   Timer {
-    interval: root.opened ? 3000 : 10000
+    interval: root.opened && root.receiving && root.visibility !== 1 ? 3000 : 10000
     repeat: true
     running: true
     triggeredOnStart: true
@@ -947,12 +1372,29 @@ Panel {
   onOpenedChanged: {
     if (opened && !busy) root.refreshStatus()
     if (!opened && !sendProc.running && !pickingDir) radarOpen = false
+    if (opened) {
+      shownSince = seenUntil
+      refreshReceived()
+    }
+    if (!opened && !pickingDir) {
+      receivedOpen = false
+      shownSince = -1
+      windowOpen = false
+      settingsOpen = false
+      cursorTarget = ""
+      removingSender = ""
+    }
   }
 
+  // `refresh` is how `omdrop on`, `off` and the settings commands, run from a
+  // terminal, show at once rather than at the next poll (bin/omdrop,
+  // panel_refresh). It asks for a status like any other; one already in
+  // flight is followed by another.
   IpcHandler {
     target: root.ipcTarget
     function toggle(): string { root.toggleOmdrop(); return "ok" }
     function status(): string { return root.stateText }
+    function refresh(): string { root.refreshStatus(); EveryBar.refreshReceived(); return "ok" }
   }
 
   BarIconButton {
@@ -976,6 +1418,17 @@ Panel {
     }
   }
 
+  Rectangle {
+    visible: root.unseen
+    width: Math.max(4, Style.space(5))
+    height: width
+    radius: width / 2
+    color: Commons.Color.accent
+    anchors.centerIn: button
+    anchors.horizontalCenterOffset: Style.bar.iconSize * 0.62
+    anchors.verticalCenterOffset: -Style.bar.iconSize * 0.52
+  }
+
   KeyboardPanel {
     id: panel
     anchorItem: button
@@ -992,12 +1445,33 @@ Panel {
       // The catcher sees keys before its descendants, so while a text field
       // is being typed into it must stand aside: otherwise Enter and Space
       // toggle Omdrop, d and n act, and h/j/k/l/x never reach the field.
-      blocked: nameField.activeFocus || senderField.activeFocus
+      blocked: nameField.activeFocus || senderField.activeFocus || removeConfirm.opened
+      Keys.onPressed: function(event) {
+        if (removeConfirm.handleKey(event)) event.accepted = true
+      }
       onCloseRequested: root.controller.hide()
-      onActivateRequested: root.toggleOmdrop()
+      onActivateRequested: root.activateCursor()
+      onDeleteRequested: root.deleteCursor()
+      onMoveRequested: function(dx, dy) {
+        if (dy !== 0) root.moveCursor(dy)
+        else if (root.cursorTarget === "slider") root.stepWindow(dx)
+      }
       onTextKey: function(t) {
         if (t === "d" || t === "D") root.toggleOmdrop()
         else if (t === "n" || t === "N") root.openRadar()
+      }
+
+      ConfirmDialog {
+        id: removeConfirm
+        anchors.fill: parent
+        z: 10
+        opened: root.removingSender !== ""
+        message: "Remove " + root.removingSender + "?"
+        confirmText: "Remove"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        onCanceled: root.removingSender = ""
+        onConfirmed: root.confirmRemoveSender()
       }
 
       Column {
@@ -1007,515 +1481,528 @@ Panel {
         anchors.top: parent.top
         spacing: Style.space(12)
 
-        Item {
-          width: parent.width
-          implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, heroSwitch.implicitHeight)
-
-          OmdropIcon {
-            id: heroIcon
-            iconSize: Style.font.display
-            color: root.busy || root.receiving ? root.foreground : root.dim
-            crossed: !root.usable
-            drifting: root.busy || root.settling
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-          }
-
-          ToggleSwitch {
-            id: heroSwitch
-            visible: root.usable
-            checked: root.receiving
-            busy: root.busy
-            foreground: root.foreground
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            onToggled: root.toggleOmdrop()
-          }
-
-          Column {
-            id: heroLabels
-            anchors.left: heroIcon.right
-            anchors.leftMargin: Style.space(14)
-            anchors.right: parent.right
-            anchors.rightMargin: heroSwitch.visible ? heroSwitch.width + Style.space(12) : 0
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(2)
-
-            Text {
-              width: parent.width
-              text: root.stateText
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              elide: Text.ElideRight
-            }
-
-            Text {
-              width: parent.width
-              visible: root.countdownText !== ""
-              text: root.countdownText
-              color: Qt.darker(root.foreground, 1.4)
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 1.2
-            }
-          }
-        }
-
-        PanelSeparator { foreground: root.foreground }
-
-        Text {
-          width: parent.width
-          visible: text !== ""
-          text: root.detailText
-          color: root.detailUrgent ? root.urgent : Qt.darker(root.foreground, 1.5)
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.WordWrap
-        }
-
-        // The one thing a first run can act on from here. Everything else
-        // doctor reports is either a command (`omdrop setup`) or a restart, so
-        // only the missing driver gets a button -- and it opens a terminal
-        // rather than installing anything quietly. Installing a kernel module
-        // is the user's decision, taken at their own sudo prompt. The firewall
-        // rule takes the same press: install-driver adds it, and only it, once
-        // everything else is current.
-        Button {
-          readonly property bool firewall: !root.driverInstallable && root.usable
-                                           && root.receiving && root.firewallText !== ""
-          visible: root.driverInstallable || firewall
-          text: firewall ? "Add the firewall rule" : "Install the Wi-Fi driver"
-          bordered: true
-          foreground: root.foreground
-          onClicked: installDriverProc.running = true
-        }
-
-        PanelSeparator { visible: root.usable; foreground: root.foreground }
-
-        // How long a press of the switch keeps us visible. Both ends are
-        // modes: the floor stops after one file arrives, the ceiling never
-        // stops on its own.
         Column {
-          visible: root.usable
           width: parent.width
           spacing: Style.space(8)
 
-          Item {
-            width: parent.width
-            implicitHeight: Math.max(windowHeader.implicitHeight, windowValue.implicitHeight)
-
-            PanelSectionHeader {
-              id: windowHeader
-              text: "STAY VISIBLE FOR"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
+          PanelHero {
+            id: hero
+            x: root.rowInset
+            width: parent.width - 2 * x + Style.space(6)
+            title: root.shownName || "Omdrop"
+            meta: root.heroStatus
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            iconComponent: Component {
+              RadarMark {
+                turning: root.busy || root.settling
+                color: root.heroNote !== "" ? root.urgent : root.busy || root.receiving ? root.foreground : root.dim
+              }
             }
-
-            Text {
-              id: windowValue
-              text: root.windowValueText
-              // Under a minute it goes urgent: the last stretch is when you
-              // care whether to press again.
-              color: root.countingDown && root.remaining <= 60 ? root.urgent : root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              font.bold: root.countingDown
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-
-              Behavior on color { ColorAnimation { duration: 200 } }
+            trailingControl: Component {
+              ToggleSwitch {
+                visible: root.usable
+                checked: root.receiving
+                busy: root.busy
+                hasCursor: root.cursorTarget === "header"
+                foreground: root.foreground
+                onToggled: root.toggleOmdrop()
+                onHovered: function(isHovered) { root.hoverCursor("header", isHovered) }
+              }
             }
           }
 
-          PanelSlider {
-            width: parent.width
-            bar: root.bar
-            minimum: 0
-            maximum: root.windowStops.length - 1
-            step: 1
-            integer: true
-            tickCount: root.windowStops.length
-            value: root.windowIndex
-            onMoved: function(v) { root.windowPicking = true; root.windowIndex = Math.round(v) }
-            onReleased: function(v) {
-              root.windowIndex = Math.round(v)
-              root.windowPicking = false
-              root.rescheduleWindow()
-            }
+          Text {
+            x: root.textColumn
+            width: parent.width - x
+            visible: text !== ""
+            text: root.heroNote
+            color: root.detailUrgent ? root.urgent : Qt.darker(root.foreground, 1.22)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+
+          // The one thing a first run can act on from here. Everything else
+          // doctor reports is either a command (`omdrop setup`) or a restart, so
+          // only the missing driver gets a button -- and it opens a terminal
+          // rather than installing anything quietly. Installing a kernel module
+          // is the user's decision, taken at their own sudo prompt. The firewall
+          // rule takes the same press: install-driver adds it, and only it, once
+          // everything else is current.
+          Button {
+            readonly property bool firewall: !root.driverInstallable && root.usable
+                                             && root.receiving && root.firewallText !== ""
+            x: root.textColumn
+            visible: root.driverInstallable || firewall
+            text: firewall ? "Add the firewall rule" : "Install the Wi-Fi driver"
+            bordered: true
+            foreground: root.foreground
+            onClicked: installDriverProc.running = true
           }
         }
 
-        // Who may send. Shown while Omdrop is off too, so the choice can be
-        // made before a window opens rather than a few seconds into one. It is
-        // saved, and applies to every window until changed.
         PanelSeparator { visible: root.usable; foreground: root.foreground }
 
-        Item {
-          visible: root.usable
-          width: parent.width
-          implicitHeight: Math.max(audienceTabs.implicitHeight, sendersButton.implicitHeight)
-
-          Row {
-            id: audienceTabs
-            spacing: Style.space(22)
-            anchors.verticalCenter: parent.verticalCenter
-
-            // nf-md-account_multiple (U+F000E) and nf-md-account_circle
-            // (U+F0009), written as surrogate pairs.
-            AudienceTab {
-              glyph: "\uDB80\uDC0E"
-              label: "EVERYONE"
-              selected: root.audience === "everyone"
-              onChosen: root.setAudience("everyone")
-            }
-            AudienceTab {
-              glyph: "\uDB80\uDC09"
-              label: "CONTACTS ONLY"
-              selected: root.audience === "contacts"
-              onChosen: root.setAudience("contacts")
-            }
-          }
-
-          // Opens the known-senders list. The count sits beside the icon in
-          // the same dark colour, and is left out while the list is empty.
-          Item {
-            id: sendersButton
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            implicitWidth: sendersRow.implicitWidth
-            implicitHeight: sendersRow.implicitHeight + Style.space(4)
-            width: implicitWidth
-            height: implicitHeight
-            readonly property color tint: root.sendersOpen || sendersMouse.containsMouse
-                                          ? root.foreground : Qt.darker(root.foreground, 2.0)
-
-            Row {
-              id: sendersRow
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(3)
-              Text {
-                // nf-md-account_multiple_plus (U+F0010)
-                text: "\uDB80\uDC10"
-                color: sendersButton.tint
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                anchors.verticalCenter: parent.verticalCenter
-              }
-              Text {
-                visible: root.senders > 0
-                text: root.senders
-                color: sendersButton.tint
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                anchors.verticalCenter: parent.verticalCenter
-              }
-            }
-
-            MouseArea {
-              id: sendersMouse
-              anchors.fill: parent
-              anchors.margins: -Style.space(4)
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.toggleSenders()
-            }
-
-            PanelToolTip {
-              visible: sendersMouse.containsMouse
-              text: "Known senders, for Contacts Only"
-              fontFamily: root.fontFamily
-            }
-          }
-        }
-
-        // The known-senders list, opened from the button above.
         Column {
-          visible: root.usable && root.sendersOpen
+          visible: root.usable
           width: parent.width
           spacing: Style.space(2)
 
-          Repeater {
-            model: root.senderList
-            delegate: Item {
-              id: senderRow
-              required property string modelData
-              width: parent.width
-              implicitHeight: senderText.implicitHeight + Style.space(10)
+          DisclosureRow {
+            key: "send"
+            glyph: "\uDB81\uDC8A"
+            label: "Send a file"
+            value: !root.radarOpen && root.namedPeers.length > 0
+                   ? root.namedPeers.length + (root.namedPeers.length === 1 ? " device" : " devices") : ""
+            open: root.radarOpen
+            onClicked: root.openRadar()
+          }
 
-              Rectangle {
-                anchors.fill: parent
-                visible: senderMouse.containsMouse
-                color: Style.hoverFillFor(root.foreground, Commons.Color.accent)
+          Item {
+            id: radarDrawer
+            visible: root.usable && height > 0
+            width: parent.width
+            height: root.radarOpen ? radarColumn.implicitHeight : 0
+            clip: true
+            Behavior on height { NumberAnimation { duration: Style.duration(260); easing.type: Easing.OutCubic } }
+
+            Column {
+              id: radarColumn
+              width: parent.width
+              spacing: Style.space(10)
+
+              // What the radar is doing, until there is nothing left to say:
+              // searching until a device is heard, resolving until the first
+              // name lookup has answered, then gone.
+              //
+              // The words stay still and only the dots move: the sentence is
+              // centred as if it always carried three dots, and the dots grow to
+              // its right in their own Text. Centring the whole string instead
+              // shifted every word left and right as the dots changed.
+              Item {
+                width: parent.width
+                visible: root.radarWorking
+                implicitHeight: statusWords.implicitHeight
+
+                TextMetrics {
+                  id: threeDots
+                  font: statusWords.font
+                  text: "..."
+                }
+
+                Text {
+                  id: statusWords
+                  x: Math.max(0, Math.round((parent.width - implicitWidth - threeDots.advanceWidth) / 2))
+                  textFormat: Text.PlainText
+                  text: root.radarStatus
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+
+                Text {
+                  anchors.left: statusWords.right
+                  anchors.baseline: statusWords.baseline
+                  textFormat: Text.PlainText
+                  text: root.radarDots
+                  color: root.dim
+                  font: statusWords.font
+                }
               }
-              Text {
-                id: senderText
+
+              // The devices that can be sent to, first under the heading, where a
+              // new one is seen the moment it arrives.
+              Repeater {
+                model: peerRows
+                delegate: PeerRow {
+                  required property string mac
+                  required property string name
+                  width: radarColumn.width
+                  peer: ({ mac: mac, name: name })
+                }
+              }
+
+              PanelSeparator {
+                visible: root.namedPeers.length > 0
+                width: parent.width
+                foreground: root.foreground
+              }
+
+              Radar {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.min(parent.width, Style.space(220))
+                peers: root.peers
+                scanning: root.scanning
+                muted: !root.soundOn
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                soundDir: Qt.resolvedUrl("share/sounds").toString().replace("file://", "")
+                onMuteToggled: root.toggleSound()
+                onPeerClicked: function(mac) { root.sendTo(mac) }
+              }
+            }
+          }
+
+          DisclosureRow {
+            key: "received"
+            visible: root.received.length > 0
+            glyph: "\uDB80\uDDDA"
+            label: "Received"
+            value: root.newCount > 0 ? root.newCount + " new" : ""
+            valueColor: Commons.Color.accent
+            open: root.receivedOpen
+            onClicked: root.receivedOpen = !root.receivedOpen
+          }
+
+          Drawer {
+            open: root.receivedOpen && root.received.length > 0
+            bottomPadding: Style.space(4)
+
+            Repeater {
+              model: root.received
+              delegate: CursorSurface {
+                id: arrivalRow
+                required property var modelData
+                readonly property string key: "received:" + modelData.path
+                hasCursor: root.cursorTarget === key
+                foreground: root.foreground
+                width: parent.width
+                implicitHeight: Style.space(34)
+
+                Item {
+                  id: arrivalThumbBox
+                  x: root.rowInset - Style.space(1.6)
+                  width: Style.font.display
+                  height: width
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  Image {
+                    id: arrivalThumb
+                    anchors.centerIn: parent
+                    width: Style.space(22)
+                    height: width
+                    source: root.receivedOpen ? root.thumbnailOf(arrivalRow.modelData) : ""
+                    sourceSize.width: width * 2
+                    sourceSize.height: height * 2
+                    fillMode: Image.PreserveAspectCrop
+                    asynchronous: true
+                    cache: false
+                    visible: status === Image.Ready
+                  }
+
+                  Text {
+                    anchors.centerIn: parent
+                    visible: arrivalThumb.status !== Image.Ready
+                    text: "\uDB80\uDE14"
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.icon
+                  }
+                }
+
+                Text {
+                  anchors.left: parent.left
+                  anchors.leftMargin: root.textColumn
+                  anchors.right: arrivalTime.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: arrivalRow.modelData.path.split("/").pop()
+                  textFormat: Text.PlainText
+                  elide: Text.ElideMiddle
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                }
+
+                Text {
+                  id: arrivalTime
+                  anchors.right: parent.right
+                  anchors.rightMargin: root.rowInset
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: Qt.formatTime(new Date(arrivalRow.modelData.time), "HH:mm")
+                  color: root.note
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onContainsMouseChanged: root.hoverCursor(arrivalRow.key, containsMouse)
+                  onClicked: root.openReceived(arrivalRow.modelData.path)
+                }
+              }
+            }
+          }
+
+          DisclosureRow {
+            key: "window"
+            glyph: "\uDB82\uDD54"
+            label: "Visible for"
+            value: root.windowOpen && !root.windowPicking ? root.windowStops[root.windowIndex].label : root.windowValueText
+            valueColor: root.countingDown && !root.windowOpen && root.remaining <= 60 ? root.urgent : root.note
+            open: root.windowOpen
+            onClicked: root.windowOpen = !root.windowOpen
+          }
+
+          Drawer {
+            open: root.windowOpen
+            topPadding: Style.space(2)
+            bottomPadding: Style.space(2)
+
+            CursorSurface {
+              hasCursor: root.cursorTarget === "slider"
+              foreground: root.foreground
+              width: parent.width
+              implicitHeight: windowSlider.implicitHeight + Style.space(2)
+
+              HoverHandler { onHoveredChanged: root.hoverCursor("slider", hovered) }
+
+              PanelSlider {
+                id: windowSlider
                 anchors.left: parent.left
-                anchors.leftMargin: Style.space(10)
-                anchors.right: removeGlyph.left
-                anchors.verticalCenter: parent.verticalCenter
-                text: senderRow.modelData
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
-              }
-              Text {
-                id: removeGlyph
+                anchors.leftMargin: root.textColumn - knobSize / 2
                 anchors.right: parent.right
-                anchors.rightMargin: Style.space(10)
+                anchors.rightMargin: root.rowInset - knobSize / 2
+                bar: root.bar
+                minimum: 0
+                maximum: root.windowStops.length - 1
+                step: 1
+                integer: true
+                tickCount: root.windowStops.length
+                value: root.windowIndex
+                onMoved: function(v) {
+                  windowStepSettle.stop()
+                  root.windowPicking = true
+                  root.windowIndex = Math.round(v)
+                }
+                onReleased: function(v) {
+                  root.windowIndex = Math.round(v)
+                  root.windowPicking = false
+                  root.rescheduleWindow()
+                }
+              }
+            }
+          }
+
+          DisclosureRow {
+            key: "audience"
+            glyph: "\uDB80\uDC0E"
+            label: "Receive from"
+            value: root.sendersOpen ? "" : root.audience === "contacts" ? "Contacts only" : "Everyone"
+            open: root.sendersOpen
+            onClicked: root.toggleSenders()
+          }
+
+          Drawer {
+            open: root.sendersOpen
+            spacing: Style.space(2)
+            bottomPadding: Style.space(8)
+
+            ChoiceRow {
+              key: "everyone"
+              label: "Everyone"
+              chosen: root.audience === "everyone"
+              onPicked: root.setAudience("everyone")
+            }
+
+            ChoiceRow {
+              key: "contacts"
+              label: "Contacts only"
+              chosen: root.audience === "contacts"
+              onPicked: root.setAudience("contacts")
+            }
+
+            Repeater {
+              model: root.audience === "contacts" ? root.senderList : []
+              delegate: CursorSurface {
+                id: senderRow
+                required property string modelData
+                hasCursor: root.cursorTarget === "sender:" + modelData
+                foreground: root.foreground
+                width: parent.width
+                implicitHeight: Style.space(28)
+
+                Text {
+                  anchors.left: parent.left
+                  anchors.leftMargin: root.textColumn
+                  anchors.right: removeGlyph.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: senderRow.modelData
+                  textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: root.note
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                }
+                Text {
+                  id: removeGlyph
+                  anchors.right: parent.right
+                  anchors.rightMargin: root.rowInset + Style.space(3.6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "\uDB80\uDD56"
+                  color: senderRow.hasCursor ? root.foreground : root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.icon
+                }
+                MouseArea {
+                  id: senderMouse
+                  anchors.fill: removeGlyph
+                  anchors.margins: -Style.space(6)
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onContainsMouseChanged: root.hoverCursor("sender:" + senderRow.modelData, containsMouse)
+                  onClicked: root.removeSender(senderRow.modelData)
+                }
+                PanelToolTip {
+                  visible: senderMouse.containsMouse
+                  text: "Remove " + senderRow.modelData
+                  fontFamily: root.fontFamily
+                }
+              }
+            }
+
+            Item {
+              visible: root.audience === "contacts"
+              width: parent.width
+              implicitHeight: senderField.implicitHeight + Style.space(6)
+
+              TextField {
+                id: senderField
+                onVisibleChanged: if (!visible && activeFocus) keyCatcher.forceActiveFocus()
+                hasCursor: root.cursorTarget === "senderField"
+                onHoveredChanged: root.hoverCursor("senderField", hovered)
+                onActiveFocusChanged: if (activeFocus && root.cursorTargets.indexOf("senderField") >= 0) root.cursorTarget = "senderField"
+                anchors.left: parent.left
+                anchors.leftMargin: root.textColumn
+                anchors.right: parent.right
+                anchors.rightMargin: root.rowInset
+                anchors.bottom: parent.bottom
+                foreground: root.foreground
+                placeholderText: "Apple ID email or phone number"
+                onTextEdited: root.senderError = ""
+                onAccepted: root.addSender(text)
+                Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+              }
+            }
+
+            Text {
+              x: root.textColumn
+              width: parent.width - x - root.rowInset
+              visible: root.audience === "contacts" && root.senderError !== ""
+              text: root.senderError
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+              topPadding: Style.space(4)
+            }
+
+            Text {
+              x: root.textColumn
+              width: parent.width - x - root.rowInset
+              visible: root.audience === "contacts" && root.senderList.length === 0 && root.senderError === ""
+              text: "Only these people can send to you. Use the email or phone number of their Apple ID."
+              color: Qt.darker(root.foreground, 1.5)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+              topPadding: Style.space(4)
+            }
+          }
+
+          DisclosureRow {
+            key: "settings"
+            glyph: "\uDB81\uDC93"
+            label: "Settings"
+            open: root.settingsOpen
+            onClicked: root.settingsOpen = !root.settingsOpen
+          }
+
+          Drawer {
+            open: root.settingsOpen
+            spacing: Style.space(8)
+            topPadding: Style.space(4)
+            bottomPadding: Style.space(4)
+
+            Item {
+              width: parent.width
+              implicitHeight: nameField.implicitHeight
+
+              Text {
+                x: root.textColumn
                 anchors.verticalCenter: parent.verticalCenter
-                text: "×"
-                color: senderMouse.containsMouse ? root.foreground : root.dim
+                text: "Name"
+                color: root.note
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
               }
-              MouseArea {
-                id: senderMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.removeSender(senderRow.modelData)
-              }
-              PanelToolTip {
-                visible: senderMouse.containsMouse
-                text: "Remove " + senderRow.modelData
-                fontFamily: root.fontFamily
+
+              TextField {
+                id: nameField
+                onVisibleChanged: if (!visible && activeFocus) keyCatcher.forceActiveFocus()
+                hasCursor: root.cursorTarget === "name"
+                onHoveredChanged: root.hoverCursor("name", hovered)
+                anchors.left: parent.left
+                anchors.leftMargin: root.settingInset
+                anchors.right: parent.right
+                anchors.rightMargin: root.rowInset
+                foreground: root.foreground
+                text: root.shownName
+                // Don't fight the user's typing: the polled name is only taken
+                // back while this field is not being edited. Leaving the field
+                // keeps what was typed, the same as Enter.
+                onActiveFocusChanged: if (activeFocus) {
+                  if (root.cursorTargets.indexOf("name") >= 0) root.cursorTarget = "name"
+                } else {
+                  root.setDeviceName(text)
+                  text = root.shownName
+                }
+                onAccepted: root.setDeviceName(text)
+                // Escape abandons the edit and hands the keys back to the panel.
+                Keys.onEscapePressed: {
+                  text = root.shownName
+                  keyCatcher.forceActiveFocus()
+                }
               }
             }
-          }
 
-          TextField {
-            id: senderField
-            width: parent.width
-            foreground: root.foreground
-            placeholderText: "Apple ID email or phone number"
-            onTextEdited: root.senderError = ""
-            onAccepted: root.addSender(text)
-            Keys.onEscapePressed: keyCatcher.forceActiveFocus()
-          }
-
-          Text {
-            width: parent.width
-            visible: root.senderError !== ""
-            text: root.senderError
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-            topPadding: Style.space(4)
-          }
-
-          Text {
-            width: parent.width
-            visible: root.senderList.length === 0 && root.senderError === ""
-            text: "In Contacts Only, only these people can send to you. Use the email or phone number of their Apple ID."
-            color: Qt.darker(root.foreground, 1.5)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-            topPadding: Style.space(4)
-          }
-        }
-
-        PanelSeparator { visible: root.usable; foreground: root.foreground }
-
-        // Sending. A header that opens downwards onto the radar, the
-        // newest name it has learnt, and the devices that can be sent to.
-        Item {
-          visible: root.usable
-          width: parent.width
-          implicitHeight: nearbyHeader.implicitHeight + Style.space(4)
-
-          PanelSectionHeader {
-            id: nearbyHeader
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            text: "SEND TO PEERS"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-          }
-
-          Text {
-            anchors.right: chevron.left
-            anchors.rightMargin: Style.space(8)
-            anchors.verticalCenter: parent.verticalCenter
-            visible: !root.radarOpen && root.namedPeers.length > 0
-            text: root.namedPeers.length + (root.namedPeers.length === 1 ? " device" : " devices")
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-          }
-
-          Text {
-            id: chevron
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            text: "\uf078"
-            rotation: root.radarOpen ? 180 : 0
-            color: nearbyMouse.containsMouse ? root.foreground : root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            Behavior on rotation { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-          }
-
-          MouseArea {
-            id: nearbyMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.openRadar()
-          }
-        }
-
-        Item {
-          id: radarDrawer
-          visible: root.usable && height > 0
-          width: parent.width
-          height: root.radarOpen ? radarColumn.implicitHeight : 0
-          clip: true
-          Behavior on height { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
-
-          Column {
-            id: radarColumn
-            width: parent.width
-            spacing: Style.space(10)
-
-            // What the radar is doing, until there is nothing left to say:
-            // searching until a device is heard, resolving until the first
-            // name lookup has answered, then gone.
-            //
-            // The words stay still and only the dots move: the sentence is
-            // centred as if it always carried three dots, and the dots grow to
-            // its right in their own Text. Centring the whole string instead
-            // shifted every word left and right as the dots changed.
             Item {
               width: parent.width
-              visible: root.radarWorking
-              implicitHeight: statusWords.implicitHeight
-
-              TextMetrics {
-                id: threeDots
-                font: statusWords.font
-                text: "..."
-              }
+              implicitHeight: folderButton.implicitHeight
 
               Text {
-                id: statusWords
-                x: Math.max(0, Math.round((parent.width - implicitWidth - threeDots.advanceWidth) / 2))
-                textFormat: Text.PlainText
-                text: root.radarStatus
-                color: root.dim
+                x: root.textColumn
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Save to"
+                color: root.note
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                font.pixelSize: Style.font.body
               }
 
-              Text {
-                anchors.left: statusWords.right
-                anchors.baseline: statusWords.baseline
-                textFormat: Text.PlainText
-                text: root.radarDots
-                color: root.dim
-                font: statusWords.font
+              // The folder, shown as a button that opens it in the chooser.
+              Button {
+                id: folderButton
+                hasCursor: root.cursorTarget === "folder"
+                onHovered: function(isHovered) { root.hoverCursor("folder", isHovered) }
+                anchors.left: parent.left
+                anchors.leftMargin: root.settingInset
+                anchors.right: parent.right
+                anchors.rightMargin: root.rowInset
+                leftAlign: true
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.body
+                iconText: "\uf07c"
+                text: root.pickingDir ? "Choosing in Files…" : root.tildify(root.downloadDir)
+                tooltipText: "Choose another folder"
+                onClicked: root.pickDownloadDir()
               }
             }
-
-            // The devices that can be sent to, first under the heading, where a
-            // new one is seen the moment it arrives.
-            Repeater {
-              model: peerRows
-              delegate: PeerRow {
-                required property string mac
-                required property string name
-                width: radarColumn.width
-                peer: ({ mac: mac, name: name })
-              }
-            }
-
-            PanelSeparator {
-              visible: root.namedPeers.length > 0
-              width: parent.width
-              foreground: root.foreground
-            }
-
-            Radar {
-              anchors.horizontalCenter: parent.horizontalCenter
-              width: Math.min(parent.width, Style.space(220))
-              peers: root.peers
-              scanning: root.scanning
-              muted: !root.soundOn
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              soundDir: Qt.resolvedUrl("share/sounds").toString().replace("file://", "")
-              onMuteToggled: root.toggleSound()
-              onPeerClicked: function(mac) { root.sendTo(mac) }
-            }
-          }
-        }
-
-        PanelSeparator { visible: root.usable; foreground: root.foreground }
-
-        Column {
-          visible: root.usable
-          width: parent.width
-          spacing: Style.space(8)
-
-          PanelSectionHeader {
-            text: "THEY SEE YOU AS"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-          }
-
-          TextField {
-            id: nameField
-            width: parent.width
-            foreground: root.foreground
-            text: root.shownName
-            // Don't fight the user's typing: the polled name is only taken
-            // back while this field is not being edited. Leaving the field
-            // keeps what was typed, the same as Enter.
-            onActiveFocusChanged: if (!activeFocus) {
-              root.setDeviceName(text)
-              text = root.shownName
-            }
-            onAccepted: root.setDeviceName(text)
-            // Escape abandons the edit and hands the keys back to the panel.
-            Keys.onEscapePressed: {
-              text = root.shownName
-              keyCatcher.forceActiveFocus()
-            }
-          }
-        }
-
-        Column {
-          visible: root.usable
-          width: parent.width
-          spacing: Style.space(8)
-
-          PanelSectionHeader {
-            text: "SAVE FILES TO"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-          }
-
-          // The folder, shown as a button that opens it in the chooser.
-          Button {
-            width: parent.width
-            leftAlign: true
-            bordered: true
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            iconText: "\uf07c"
-            text: root.pickingDir ? "Choosing in Files…" : root.tildify(root.downloadDir)
-            tooltipText: "Choose another folder"
-            onClicked: root.pickDownloadDir()
           }
         }
       }
@@ -1529,6 +2016,7 @@ Panel {
     required property var peer
     readonly property bool target: root.sendingTo === peer.mac
 
+    hasCursor: root.cursorTarget === "peer:" + peer.mac
     foreground: root.foreground
     implicitHeight: rowText.implicitHeight + Style.spacing.rowPaddingX
 
@@ -1543,8 +2031,8 @@ Panel {
 
       SequentialAnimation {
         id: flashAnim
-        NumberAnimation { target: flash; property: "opacity"; to: 0.45; duration: 120; easing.type: Easing.OutQuad }
-        NumberAnimation { target: flash; property: "opacity"; to: 0; duration: 1400; easing.type: Easing.InQuad }
+        NumberAnimation { target: flash; property: "opacity"; to: 0.45; duration: Style.duration(120); easing.type: Easing.OutQuad }
+        NumberAnimation { target: flash; property: "opacity"; to: 0; duration: Style.duration(1400); easing.type: Easing.InQuad }
       }
     }
     Component.onCompleted: if (root.claimFlash(peer.mac)) flashAnim.start()
@@ -1554,8 +2042,8 @@ Panel {
       z: 1   // above the row's MouseArea, so the cancel button gets its clicks
       anchors.left: parent.left
       anchors.right: parent.right
-      anchors.leftMargin: Style.spacing.controlPaddingX
-      anchors.rightMargin: Style.spacing.controlPaddingX
+      anchors.leftMargin: root.textColumn
+      anchors.rightMargin: root.rowInset
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(2)
 
@@ -1666,7 +2154,7 @@ Panel {
           width: track.width * 0.3
 
           NumberAnimation on x {
-            running: segment.visible && track.visible
+            running: segment.visible && track.visible && !Style.reduceMotion
             loops: Animation.Infinite
             from: -segment.width; to: track.width
             duration: 1100; easing.type: Easing.InOutQuad
@@ -1687,7 +2175,7 @@ Panel {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: sendProc.running ? Qt.BusyCursor : Qt.PointingHandCursor
-      onContainsMouseChanged: row.hasCursor = containsMouse
+      onContainsMouseChanged: root.hoverCursor("peer:" + row.peer.mac, containsMouse)
       onClicked: root.sendTo(row.peer.mac)
     }
 

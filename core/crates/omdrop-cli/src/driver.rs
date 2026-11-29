@@ -3,7 +3,7 @@
 //! and the one firewall rule Omdrop needs.
 
 use std::cmp::Ordering;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -13,7 +13,9 @@ use serde_json::{Map, Value};
 
 use crate::ctx::ctx;
 use crate::identity::{Out, id};
-use crate::proc::{Captured, capture, capture_bounded, run, run_quiet, timeout_duration};
+use crate::proc::{
+    Captured, capture, capture_bounded, capture_cmd, run, run_quiet, timeout_duration,
+};
 use crate::util::{
     die, env_nonempty, have, home, is_executable, py_json, shell_quote, strip_trailing_newlines,
 };
@@ -26,11 +28,11 @@ pub const DRIVER_PKG: &str = "brcmfmac-awdl-dkms";
 /// drift away from what anyone reviewed. It also appears literally in the
 /// build script below, because a baseline scanner cannot resolve a variable;
 /// a test keeps the two equal.
-pub const DRIVER_COMMIT: &str = "e7891ab56957dde46f134c1991e4e4717f94d2e4";
+pub const DRIVER_COMMIT: &str = "59090897cc36ba16cb884efd64db15115b7a0320";
 /// The package version that commit builds. install-driver rebuilds any older
 /// installed driver: a fix inside the helper changes nothing a feature probe
 /// could see.
-const DRIVER_VERSION: &str = "0.10.0";
+const DRIVER_VERSION: &str = "0.11.0";
 /// The first driver whose sender, send-to-peer and advertiser follow the
 /// identity contract. Moving the identity into 1Password needs it.
 const DRIVER_IDENTITY_VERSION: &str = "0.7.0";
@@ -43,6 +45,9 @@ const RECEIVER_PKGS: &str = "python-libarchive-c keyutils";
 /// follow the identity contract. Newer features are found by asking the
 /// sender (`--help`), not by version.
 const BACKEND_CONTRACT_MIN: &str = "0.7.0";
+/// The first omdrop-awdl whose sender keeps every peer on one line of its own (the plugin's
+/// NAMES_CLEAN_VERSION): a streamed row from it can't be forged inside another device's name.
+const NAMES_CLEAN_VERSION: &str = "0.10.1";
 /// Item IDs Omdrop reports itself, and the panel acts on. A backend's own
 /// item under one of these names is passed on as backend-<id>, so its
 /// sentence still shows but no button offers a fix that cannot fix it.
@@ -50,8 +55,6 @@ const PLUGIN_ITEM_IDS: [&str; 4] = ["driver", "library", "service", "firewall"];
 /// A probe is a few hundred bytes; anything past this is not an answer.
 const PROBE_MAX: usize = 1 << 20;
 
-/// The first and only finding on a machine the Broadcom driver cannot help.
-const NO_BROADCOM: &str = "This computer has no Apple Broadcom Wi-Fi, which Omdrop's own driver needs: it runs only on Apple Silicon Macs, not in a virtual machine. Other Wi-Fi cards need a different radio backend (docs/radio-backend.md).";
 const LAUNCHER: &str = "omarchy-launch-floating-terminal-with-presentation";
 
 /// UFW's default-drop policy sees AirDrop's TCP after the AWDL data path has
@@ -108,19 +111,54 @@ pub fn receiver_libs_installed() -> bool {
     ) == 0
 }
 
-/// Broadcom (vendor 0x14e4) network hardware on PCI, where Apple's Wi-Fi
-/// sits on Apple Silicon. A VM such as Try Omarchy has no AWDL-capable radio.
 /// OMDROP_SYSFS lets the tests describe the hardware instead of depending on
 /// the machine they run on.
-pub fn apple_broadcom_wifi() -> bool {
-    let sysfs = env_nonempty("OMDROP_SYSFS").unwrap_or_else(|| "/sys".to_string());
-    let Ok(entries) = std::fs::read_dir(Path::new(&sysfs).join("bus/pci/devices")) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
+fn sysfs() -> PathBuf {
+    PathBuf::from(env_nonempty("OMDROP_SYSFS").unwrap_or_else(|| "/sys".to_string()))
+}
+
+/// The device ID of the first Broadcom (vendor 0x14e4) network controller
+/// on PCI, empty when it cannot be read.
+fn broadcom_wifi_device() -> Option<String> {
+    let entries = std::fs::read_dir(sysfs().join("bus/pci/devices")).ok()?;
+    entries.flatten().find_map(|e| {
         let read = |n: &str| crate::util::read_trimmed(&e.path().join(n)).unwrap_or_default();
-        read("vendor") == "0x14e4" && read("class").starts_with("0x0280")
+        (read("vendor") == "0x14e4" && read("class").starts_with("0x0280")).then(|| read("device"))
     })
+}
+
+/// Apple Silicon, by its device tree: the root node is compatible with
+/// "apple,<board>". Intel Macs have Broadcom Wi-Fi too, but neither the AWDL
+/// firmware Asahi loads from macOS nor the Asahi kernel omdrop-awdl builds
+/// against, so its package does not even build there (arch=aarch64).
+fn apple_silicon() -> bool {
+    std::fs::read(sysfs().join("firmware/devicetree/base/compatible")).is_ok_and(|c| {
+        c.split(|&b| b == 0)
+            .any(|entry| entry.starts_with(b"apple,"))
+    })
+}
+
+/// Broadcom network hardware on an Apple Silicon Mac, which is where Apple's
+/// Wi-Fi sits. A VM such as Try Omarchy, an Intel Mac, or another laptop
+/// has no radio the driver can configure.
+pub fn apple_broadcom_wifi() -> bool {
+    apple_silicon() && broadcom_wifi_device().is_some()
+}
+
+/// The first and only finding on a machine the Broadcom driver cannot help:
+/// why apple_broadcom_wifi said no, and where to go instead.
+fn no_apple_broadcom_say() -> &'static str {
+    match broadcom_wifi_device().as_deref() {
+        Some("0x43a0") => {
+            "This computer's Wi-Fi is a Broadcom BCM4360, which Omdrop's own driver cannot drive: it runs only on Apple Silicon Macs. Install omdrop-bcm4360 for it (https://github.com/bydash-xyz/omdrop-bcm4360)."
+        }
+        None => {
+            "This computer has no Apple Broadcom Wi-Fi, which Omdrop's own driver needs: it runs only on Apple Silicon Macs, not in a virtual machine. Other Wi-Fi cards need a different radio backend (docs/radio-backend.md)."
+        }
+        Some(_) => {
+            "This computer's Broadcom Wi-Fi is not one Omdrop can drive: Omdrop's own driver runs only on Apple Silicon Macs, and omdrop-bcm4360 only on the BCM4360. A USB Wi-Fi adapter that Owly supports can work instead, with omdrop-owl (docs/radio-backend.md)."
+        }
+    }
 }
 
 // The radio half is a separate package: omdrop-awdl for Apple's Broadcom
@@ -208,6 +246,17 @@ fn awdl_backend() -> bool {
 /// leaves alone. One that hangs counts: it is not known to be omdrop-awdl.
 fn foreign_backend() -> bool {
     probing() && !awdl_backend()
+}
+
+/// Whether each streamed `--list --names` row can be trusted as it arrives: core's own sender,
+/// or omdrop-awdl at NAMES_CLEAN_VERSION or newer, by its probe. A missing or hung probe, another
+/// backend, or an older version all count as no, as `sender_names_clean` does in `bin/omdrop`.
+pub fn sender_names_clean() -> bool {
+    ctx().core_sender
+        || (awdl_backend() && {
+            let version = probe_field("version");
+            !version.is_empty() && vercmp(&version, NAMES_CLEAN_VERSION).is_ge()
+        })
 }
 
 fn radio_probe_hung() -> bool {
@@ -340,6 +389,32 @@ fn installed_pkg(name: &str) -> Option<String> {
     Some(text.rsplit(' ').next().unwrap_or_default().to_string())
 }
 
+/// The version of `name` the sync databases on disk offer, from `pacman -Si`
+/// in the C locale (its field names are translated otherwise).
+fn repo_pkg_version(name: &str) -> Option<String> {
+    let (code, out) = capture_cmd(
+        Command::new("pacman")
+            .args(["-Si", name])
+            .env("LC_ALL", "C")
+            .stderr(std::process::Stdio::null()),
+    );
+    if code != 0 {
+        return None;
+    }
+    si_version(&String::from_utf8_lossy(&out))
+}
+
+/// The first `Version : ...` field of `pacman -Si` output: the first
+/// repository's, which `pacman -S` installs.
+fn si_version(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "Version").then(|| value.trim().to_owned())
+        })
+        .filter(|v| !v.is_empty())
+}
+
 /// Whether version `a` is older than `b`, in pacman's order.
 pub fn version_lt(a: &str, b: &str) -> bool {
     vercmp(a, b).is_lt()
@@ -457,19 +532,37 @@ pub fn driver_current() -> bool {
     installed_pkg(DRIVER_PKG).is_some_and(|v| vercmp(&v, DRIVER_VERSION).is_ge())
 }
 
+/// Whether omdrop-awdl says the running kernel's own brcmfmac supplies
+/// AWDL (its probe's `module` is `kernel`). Its DKMS build stands aside for
+/// such a kernel, so the package brings only userspace. Never inferred here
+/// from module paths or kernel versions: a backend that does not say is not.
+fn awdl_native() -> bool {
+    awdl_backend() && probe_field("module") == "kernel"
+}
+
 /// With omdrop-awdl's hooks installed: a driver older than the one this
 /// release pins, as the `driver` item, whose button runs install-driver.
-/// The hooks' own probe cannot tell, as it is the installed package's.
+/// The hooks' own probe cannot tell, as it is the installed package's. On a
+/// kernel whose own driver does AWDL, the update is the package's helpers,
+/// and saying the Wi-Fi driver is old would send someone after a module
+/// that is not in use.
 fn driver_outdated() -> Option<(String, String)> {
-    (!driver_current()).then(|| {
-        (
-            "driver".to_string(),
-            format!(
-                "The Wi-Fi driver is older than the {DRIVER_VERSION} this version of Omdrop needs (installed: {}). Update it with: omdrop install-driver",
-                or_none(&installed_pkg(DRIVER_PKG).unwrap_or_default())
-            ),
+    if driver_current() {
+        return None;
+    }
+    let installed = installed_pkg(DRIVER_PKG).unwrap_or_default();
+    let say = if awdl_native() {
+        format!(
+            "AirDrop's helpers (omdrop-awdl {}) are older than the {DRIVER_VERSION} this version of Omdrop needs. This kernel's own Wi-Fi driver does AirDrop, so updating them builds no driver. Update them with: omdrop install-driver",
+            or_none(&installed)
         )
-    })
+    } else {
+        format!(
+            "The Wi-Fi driver is older than the {DRIVER_VERSION} this version of Omdrop needs (installed: {}). Update it with: omdrop install-driver",
+            or_none(&installed)
+        )
+    };
+    Some(("driver".to_string(), say))
 }
 
 const CORE_PKG: &str = "omdrop-core";
@@ -488,12 +581,17 @@ fn core_wanted(plugin: &Path) -> Option<String> {
 }
 
 /// Where `omdrop install-core` installs: Apple's Broadcom Wi-Fi, with
-/// omdrop-awdl's helper or its hooks, on hardware that backend says it can
-/// drive, until core has run on other backends.
+/// omdrop-awdl's helper or its hooks, and omdrop-owl, on hardware the backend
+/// says it can drive. Core runs here only beside a backend's hooks, so an
+/// omdrop-owl without them (before 0.4.0) never gets this far.
 fn core_supported() -> bool {
     match radio_probe() {
         Probe::None => apple_broadcom_wifi(),
-        _ => awdl_backend() && probe_field("hardware") != "false",
+        Probe::Answer(_) => {
+            let backend = probe_field("backend");
+            (backend == "awdl" || backend == "owl") && probe_field("hardware") != "false"
+        }
+        _ => false,
     }
 }
 
@@ -640,7 +738,7 @@ pub fn prereqs_missing() -> Vec<(String, String)> {
     }
     // First, and alone: nothing else on this list can be fixed here.
     if !apple_broadcom_wifi() {
-        missing.push(("hardware".to_string(), NO_BROADCOM.to_string()));
+        missing.push(("hardware".to_string(), no_apple_broadcom_say().to_string()));
         return missing;
     }
     if !receiver_libs_installed() {
@@ -889,7 +987,7 @@ pub fn build_script(
             // source they built as root, /tmp is RAM on this hardware, and a
             // later version is a pull rather than a fresh clone.
             build.push_str(&format!(
-                "\nmkdir -p \"$(dirname '{src}')\"\nif [ -d '{src}/.git' ]; then\n  git -C '{src}' fetch --quiet origin\nelse\n  git clone --quiet {DRIVER_REPO} '{src}'\nfi\necho 'Building driver commit {DRIVER_COMMIT}'\ngit -C '{src}' checkout --detach e7891ab56957dde46f134c1991e4e4717f94d2e4 && makepkg --dir '{src}' -si"
+                "\nmkdir -p \"$(dirname '{src}')\"\nif [ -d '{src}/.git' ]; then\n  git -C '{src}' fetch --quiet origin\nelse\n  git clone --quiet {DRIVER_REPO} '{src}'\nfi\necho 'Building driver commit {DRIVER_COMMIT}'\ngit -C '{src}' checkout --detach 59090897cc36ba16cb884efd64db15115b7a0320 && makepkg --dir '{src}' -si"
             ));
         }
     }
@@ -928,13 +1026,16 @@ pub fn cmd_install_driver() -> i32 {
         return 0;
     }
     if !awdl && !apple_broadcom_wifi() {
-        die(NO_BROADCOM);
+        die(no_apple_broadcom_say());
     }
     let libs_missing = !receiver_libs_installed();
     let driver_needed = !helper || !driver_current();
     // `pacman -Si` reads the sync databases already on disk and deliberately
-    // does not refresh them: -Sy alone is how partial upgrades happen.
-    let repo_has_driver = driver_needed && run_quiet("pacman", &["-Si", DRIVER_PKG]) == 0;
+    // does not refresh them: -Sy alone is how partial upgrades happen. So
+    // they can be stale: a repository package older than the pin is not the
+    // driver this version needs, and the pinned commit is built instead.
+    let repo_has_driver = driver_needed
+        && repo_pkg_version(DRIVER_PKG).is_some_and(|v| vercmp(&v, DRIVER_VERSION).is_ge());
     let build = build_script(
         &self_q,
         libs_missing,
@@ -942,16 +1043,36 @@ pub fn cmd_install_driver() -> i32 {
         repo_has_driver,
         firewall_needed(),
     );
-    const INTRO: &str = "Omdrop requires a patched wifi driver, which requires administrative privilege to install. You will be prompted for your password.";
+    // Say what the script installs. Without a driver update it is only the
+    // receiver's packages (and the firewall rule). On a kernel whose own
+    // driver does AWDL, the package's DKMS build stands aside and what
+    // installs is its userspace: say so, not "patched driver". The intro goes
+    // into the launcher inside single quotes: no apostrophes.
+    let (intro, what) = if !driver_needed {
+        (
+            "Omdrop needs a few packages for its receiver, which requires administrative privilege to install. You will be prompted for your password.",
+            "what the receiver needs",
+        )
+    } else if awdl_native() {
+        (
+            "Omdrop needs a newer omdrop-awdl for its AirDrop helpers. The Wi-Fi driver in this kernel does AirDrop, so no driver is built. Installing requires administrative privilege. You will be prompted for your password.",
+            "AirDrop's helpers",
+        )
+    } else {
+        (
+            "Omdrop requires a patched wifi driver, which requires administrative privilege to install. You will be prompted for your password.",
+            "the driver",
+        )
+    };
     if !have(LAUNCHER) {
-        outln!("{INTRO}");
+        outln!("{intro}");
         outln!();
-        outln!("Install the driver with:");
+        outln!("Install {what} with:");
         outln!("\n{build}\n");
         return 0;
     }
-    outln!("Opening a terminal to install the driver.");
-    launch_install(&build, INTRO)
+    outln!("Opening a terminal to install {what}.");
+    launch_install(&build, intro)
 }
 
 /// The driver and the receiver's packages are current: only the firewall

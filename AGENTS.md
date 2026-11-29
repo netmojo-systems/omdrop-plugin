@@ -15,7 +15,7 @@ Omdrop is moving from bash and Python to Rust. **All new development goes into t
 
 The panel (`Panel.qml` and the other QML files), the agent skill (`skills/`) and the link handler belong to the plugin only; they have no Rust counterpart.
 
-Omdrop runs the Rust version wherever the radio backend supports it, and the bash and Python programs elsewhere. Today that is omdrop-awdl; omdrop-owl follows once it ships core's hooks (#73). With a supported backend, `omdrop setup` and `omdrop doctor` offer core, `omdrop install-core` installs it, and the plugin then hands it every command.
+Omdrop runs the Rust version wherever the radio backend supports it, and the bash and Python programs elsewhere. Today that is omdrop-awdl, omdrop-bcm4360, and omdrop-owl (from [Owly](https://github.com/t4t5/owly)) from 0.4.0, which ships core's hooks. `setup` and `doctor` offer core with omdrop-awdl and with an omdrop-owl that has its hooks (`core_supported` in `bin/omdrop` and `core/crates/omdrop-cli/src/driver.rs`, #73). With a supported backend, `omdrop setup` and `omdrop doctor` offer core, `omdrop install-core` installs it, and the plugin then hands it every command.
 
 Epic #73 tracks the migration. Rust becomes the only implementation in 1.0.0, once this plugin, omdrop-awdl and omdrop-owl all run on it.
 

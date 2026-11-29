@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omdrop_identity::apple::Record;
 use omdrop_identity::{Identity, Source};
@@ -126,6 +126,7 @@ fn start(contacts_only: bool, tweak: impl FnOnce(&mut Settings)) -> Fixture {
         known_senders_path,
         min_free_bytes: 0,
         limits: ConnLimits::default(),
+        iface: "lo".into(),
     };
     tweak(&mut settings);
     let receiver = self_signed("receiver");
@@ -439,13 +440,46 @@ fn ask_then_upload_on_one_connection_stores_the_files() {
 }
 
 #[test]
+fn an_x_cpio_upload_from_older_ios_is_stored() {
+    // iOS 16 labels the same compressed CPIO archive `application/x-cpio`;
+    // a 415 made the iPhone report every transfer as failed (plugin #40).
+    let fx = start(false, |_| {});
+    for (name, body) in [
+        ("dvzip.jpg", dvzip(&[("dvzip.jpg", b"jpeg bytes")])),
+        ("gzip.jpg", gzip(&cpio_of(&[("gzip.jpg", b"jpeg bytes")]))),
+    ] {
+        let mut c = connect(&fx, false);
+        let (status, _) = post(&mut c, "/Ask", &ask_body(None));
+        assert_eq!(status, 200, "{name}");
+        request(
+            &mut c,
+            "/Upload",
+            &[
+                ("Content-Type", "application/x-cpio"),
+                ("TransferID", name),
+                ("Expect", "100-continue"),
+            ],
+            &body,
+            true,
+        );
+        assert_eq!(response(&mut c).0, 200, "{name}");
+        assert_eq!(
+            std::fs::read(fx.dest().join(name)).unwrap(),
+            b"jpeg bytes",
+            "{name}"
+        );
+    }
+    assert_eq!(fx.files(), ["dvzip.jpg", "gzip.jpg"]);
+}
+
+#[test]
 fn hostile_uploads_are_refused_and_leave_nothing() {
     let fx = start(false, |_| {});
     let mut c = connect(&fx, false);
     request(
         &mut c,
         "/Upload",
-        &[("Content-Type", "application/x-cpio")],
+        &[("Content-Type", "text/plain")],
         b"x",
         false,
     );
@@ -688,6 +722,14 @@ fn raw(fx: &Fixture) -> TcpStream {
 }
 
 #[test]
+fn a_connection_from_another_interface_is_closed_before_tls() {
+    // ::1 is on lo, so to a receiver serving another interface it came in elsewhere.
+    let fx = start(false, |s| s.iface = "omdrop-test0".into());
+    assert!(closed_by_server(&mut raw(&fx), Duration::from_secs(5)));
+    assert!(fx.server.live.lock().unwrap().is_empty());
+}
+
+#[test]
 fn one_peer_cannot_hold_more_than_its_share_of_connections() {
     let fx = start(false, |s| s.limits.max_per_peer = 2);
     let first = raw(&fx);
@@ -801,21 +843,51 @@ fn log_labels_leave_no_room_for_forgery() {
     assert_eq!(transfer_label("x: stored /etc/passwd"), "xstoredetcpasswd");
     assert_eq!(transfer_label("..."), "upload");
     assert_eq!(transfer_label(&"a".repeat(100)).len(), 64);
-    let names: Vec<String> = (0..512)
-        .map(|i| format!("{i:03}{}", "n".repeat(250)))
-        .collect();
-    let lines = stored_lines(&names);
-    assert!(lines.len() > 1);
-    assert!(lines.iter().all(|l| l.len() <= MAX_STORED_LINE_BYTES));
-    let rejoined: Vec<String> = lines
-        .iter()
-        .flat_map(|l| l.split(", ").map(str::to_string))
-        .collect();
-    assert_eq!(rejoined, names);
+}
+
+/// One record per stored name: a name holding `, ` is never split, and 200
+/// names of about 200 bytes are all named, each under the log's cap.
+#[test]
+fn each_stored_name_has_a_record_of_its_own() {
+    assert_eq!(stored_records("T-1", &[]), ["upload T-1: stored "]);
     assert_eq!(
-        stored_lines(&["a.txt".into(), "b.txt".into()]),
-        ["a.txt, b.txt"]
+        stored_records("T-1", &["private.png, sent.txt".into()]),
+        ["upload T-1: stored private.png, sent.txt"]
     );
+    assert_eq!(
+        stored_records("T-1", &["a.txt".into(), "b, c.txt".into()]),
+        [
+            "upload T-1 (1/2): stored a.txt",
+            "upload T-1 (2/2): stored b, c.txt"
+        ]
+    );
+    let names: Vec<String> = (0..200)
+        .map(|i| format!("{i:03}, {}.jpg", "n".repeat(196)))
+        .collect();
+    let records = stored_records("T-1", &names);
+    assert_eq!(records.len(), 200);
+    for (k, (record, name)) in records.iter().zip(&names).enumerate() {
+        assert_eq!(
+            *record,
+            format!("upload T-1 ({}/200): stored {name}", k + 1)
+        );
+        assert_eq!(crate::log::escape(record), *record);
+    }
+}
+
+/// A line separator in a received name would be escaped in the log, which
+/// would then name a file that does not exist: it is dropped when stored.
+#[test]
+fn a_name_with_a_line_separator_is_stored_and_logged_without_it() {
+    let fx = start(false, |_| {});
+    let mut c = connect(&fx, false);
+    assert_eq!(
+        upload(&mut c, &dvzip(&[("a\u{2028}b\u{2029}.txt", b"x")])),
+        200
+    );
+    assert_eq!(fx.files(), ["ab.txt"]);
+    let record = &stored_records("T", &fx.files())[0];
+    assert_eq!(crate::log::escape(record), "upload T: stored ab.txt");
 }
 
 #[test]
@@ -840,6 +912,124 @@ fn links_with_spaces_are_not_stored() {
         200
     );
     assert!(fx.files().is_empty());
+}
+
+fn links_ask(urls: &[&str]) -> Vec<u8> {
+    let mut d = Dictionary::new();
+    d.insert(
+        "TransferType".into(),
+        Value::Dictionary(Dictionary::from_iter([(
+            "links".to_string(),
+            Value::Integer(1.into()),
+        )])),
+    );
+    d.insert(
+        "Items".into(),
+        Value::Array(urls.iter().map(|u| Value::String((*u).into())).collect()),
+    );
+    plist_bytes(d)
+}
+
+/// A links Ask is the whole transfer, so it gets an upload's budget: 512
+/// links a time, any number of times, must not fill the disk past
+/// MIN_FREE_BYTES.
+#[test]
+fn links_past_the_receive_budget_are_refused_and_none_stored() {
+    let ask = links_ask(&["https://example.com/a", "https://example.com/b"]);
+    for tweak in [
+        (|s: &mut Settings| s.min_free_bytes = u64::MAX) as fn(&mut Settings),
+        |s| s.max_receive_percent = 0,
+    ] {
+        let fx = start(false, tweak);
+        assert_eq!(post(&mut connect(&fx, false), "/Ask", &ask).0, 507);
+        assert!(fx.files().is_empty());
+    }
+    // Within budget, all are stored.
+    let fx = start(false, |_| {});
+    assert_eq!(post(&mut connect(&fx, false), "/Ask", &ask).0, 200);
+    assert_eq!(fx.files(), ["example.com-a.url", "example.com-b.url"]);
+    // Each costs its file and a block.
+    let url = "https://example.com/";
+    assert_eq!(
+        links_cost(&[url, url]),
+        2 * ("[InternetShortcut]\nURL=\n".len() + url.len() + 4096) as u64
+    );
+}
+
+/// Two links Asks that each fit the budget alone, but not together, sent
+/// at once: one is stored whole, the other refused with nothing stored.
+/// Checked against the same free bytes without the links lock, both passed.
+#[test]
+fn concurrent_links_asks_cannot_share_the_same_free_bytes() {
+    // Links of the longest URL: each file then takes about what it is
+    // charged (12 KiB) on tmpfs and 4 KiB-block filesystems, so after one
+    // Ask is written the other no longer fits.
+    let base = "https://example.com/";
+    let ask_of = |tag: &str| -> Vec<String> {
+        (0..120)
+            .map(|i| {
+                let head = format!("{base}{tag}{i:03}-");
+                format!("{head}{}", "a".repeat(MAX_LINK_URL_BYTES - head.len()))
+            })
+            .collect()
+    };
+    let (a, b) = (ask_of("a"), ask_of("b"));
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let b: Vec<&str> = b.iter().map(String::as_str).collect();
+    let cost = links_cost(&a);
+    assert_eq!(cost, links_cost(&b));
+    // Room for one and a half Asks.
+    let free = ReceiveBudget::of(&std::env::temp_dir(), 100, 0)
+        .unwrap()
+        .unwrap()
+        .free_bytes;
+    let fx = start(false, |s| {
+        s.max_receive_percent = 100;
+        s.min_free_bytes = free - cost * 3 / 2;
+    });
+    let (body_a, body_b) = (links_ask(&a), links_ask(&b));
+    // Both wait at the lock, so both are in flight when it opens.
+    let held = fx.server.links.lock().unwrap();
+    let statuses = std::thread::scope(|s| {
+        let asks: Vec<_> = [&body_a, &body_b]
+            .into_iter()
+            .map(|body| {
+                let mut c = connect(&fx, false);
+                s.spawn(move || post(&mut c, "/Ask", body).0)
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(held);
+        let mut statuses: Vec<u16> = asks.into_iter().map(|h| h.join().unwrap()).collect();
+        statuses.sort_unstable();
+        statuses
+    });
+    assert_eq!(statuses, [200, 507]);
+    let files = fx.files();
+    assert_eq!(files.len(), 120, "{} files", files.len());
+    // Which Ask each stored link came from: its URL's tag.
+    let tag_at = "[InternetShortcut]\nURL=https://example.com/".len();
+    let stored: std::collections::BTreeSet<u8> = files
+        .iter()
+        .map(|f| std::fs::read(fx.dest().join(f)).unwrap()[tag_at])
+        .collect();
+    assert_eq!(stored.len(), 1, "both Asks stored links");
+}
+
+#[test]
+fn links_longer_than_8192_bytes_are_not_stored() {
+    let fx = start(false, |_| {});
+    let base = "https://example.com/";
+    let longest = format!("{base}{}", "a".repeat(MAX_LINK_URL_BYTES - base.len()));
+    let over = format!("{longest}b");
+    let ask = links_ask(&[&over, &longest]);
+    assert_eq!(post(&mut connect(&fx, false), "/Ask", &ask).0, 200);
+    let files = fx.files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(
+        std::fs::read_to_string(fx.dest().join(&files[0])).unwrap(),
+        format!("[InternetShortcut]\nURL={longest}\n")
+    );
 }
 
 #[test]
@@ -939,6 +1129,29 @@ fn a_closing_chunk_sent_after_the_early_answer_is_drained_not_reset() {
     c.get_mut().write_all(b"0\r\n\r\n").unwrap();
     c.get_mut().flush().unwrap();
     assert!(matches!(after_answer(&mut c), Ok(0)), "not a clean close");
+    assert_eq!(fx.files(), ["late.bin"]);
+}
+
+#[test]
+fn a_closing_chunk_is_drained_after_the_body_deadline_has_passed() {
+    // The archive is whole before the quiet boundary step ends, by which
+    // time the body's rate deadline has passed: the drain must not inherit it.
+    let fx = start(false, |s| {
+        patient_limits(s);
+        s.limits.body_grace = Duration::from_millis(100);
+    });
+    let mut c = connect(&fx, false);
+    upload_without_closing_chunk(&mut c, &dvzip(&[("late.bin", b"late")]));
+    assert_eq!(response(&mut c).0, 200);
+    // Closed only once the drain has waited its quiet time for the chunk,
+    // not at once, which would reset a chunk still on the way.
+    let answered = Instant::now();
+    assert!(matches!(after_answer(&mut c), Ok(0)), "not a clean close");
+    assert!(
+        answered.elapsed() >= Duration::from_millis(250),
+        "{:?}",
+        answered.elapsed()
+    );
     assert_eq!(fx.files(), ["late.bin"]);
 }
 
@@ -1105,4 +1318,137 @@ fn racing_threads_never_hold_more_slots_than_the_cap() {
         peak.load(Ordering::SeqCst)
     );
     assert_eq!(counter.load(Ordering::SeqCst), 0);
+}
+
+/// Send a request head and part of its body, then end the TCP stream without
+/// TLS's close_notify, as a sender does when it cancels or walks out of range.
+/// The receiver reads an unclean end; this side keeps reading, to see whether
+/// anything is answered. Returns what arrived.
+fn leave_mid_request(
+    c: &mut Client,
+    path: &str,
+    content_type: &str,
+    partial: &[u8],
+    chunked: bool,
+) -> Vec<u8> {
+    let mut out = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: {content_type}\r\n");
+    if chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n\r\n3e8\r\n");
+    } else {
+        out.push_str("Content-Length: 1000\r\n\r\n");
+    }
+    let mut bytes = out.into_bytes();
+    bytes.extend(partial);
+    c.get_mut().write_all(&bytes).unwrap();
+    c.get_mut().flush().unwrap();
+    let sock = c.get_mut().get_mut();
+    sock.shutdown(std::net::Shutdown::Write).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut answer = Vec::new();
+    // The receiver's clean close ends this with Ok, a reset with an error;
+    // either way, only what arrived before it matters. A timeout means the
+    // receiver kept the connection open, which a departed sender must not
+    // cost it.
+    if let Err(e) = c.read_to_end(&mut answer) {
+        assert!(
+            !omdrop_proto::http::is_timeout(&e),
+            "the receiver kept the connection open: {e}"
+        );
+    }
+    answer
+}
+
+#[test]
+fn a_sender_that_leaves_mid_upload_gets_no_answer_and_frees_its_slot() {
+    let fx = start(false, |_| {});
+    // The start of a real archive, so the decoder is still waiting for the
+    // rest when the sender leaves.
+    let archive = dvzip(&[("big.bin", &vec![5u8; 200_000])]);
+    // More departures than there are upload slots: each must give its back.
+    for chunked in [false, true, false, true] {
+        let mut c = connect(&fx, false);
+        let answer = leave_mid_request(
+            &mut c,
+            "/Upload",
+            "application/x-dvzip",
+            &archive[..300],
+            chunked,
+        );
+        // Not "507 storage failed": the disk is fine, and the sender has gone.
+        assert_eq!(String::from_utf8_lossy(&answer), "", "chunked={chunked}");
+    }
+    assert!(fx.files().is_empty(), "{:?}", fx.files());
+    let mut c = connect(&fx, false);
+    request(
+        &mut c,
+        "/Upload",
+        &[("Content-Type", "application/x-dvzip")],
+        &dvzip(&[("after.txt", b"after")]),
+        true,
+    );
+    assert_eq!(response(&mut c).0, 200);
+    assert_eq!(fx.files(), ["after.txt"]);
+}
+
+#[test]
+fn an_upload_cannot_outlast_its_body_deadline_inside_one_tls_record() {
+    let fx = start(false, |s| s.limits.body_grace = Duration::from_millis(500));
+    let mut c = connect(&fx, false);
+    c.get_mut()
+        .write_all(
+            b"POST /Upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-dvzip\r\n\
+              Transfer-Encoding: chunked\r\n\r\n",
+        )
+        .unwrap();
+    c.get_mut().flush().unwrap();
+    let holding = || fx.server.uploads.load(Ordering::SeqCst);
+    let waited = Instant::now();
+    while holding() == 0 && waited.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(holding(), 1);
+
+    // One TLS record carrying a chunk-size line, sent a ciphertext byte at a
+    // time: rustls returns nothing until the whole record is in.
+    let StreamOwned { mut conn, mut sock } = c.into_inner();
+    conn.writer()
+        .write_all(format!("1;{}\r\n", "a".repeat(100)).as_bytes())
+        .unwrap();
+    let mut record = Vec::new();
+    conn.write_tls(&mut record).unwrap();
+    let started = Instant::now();
+    let mut sent = 0;
+    for byte in &record {
+        if holding() == 0 || sock.write_all(std::slice::from_ref(byte)).is_err() {
+            break;
+        }
+        sent += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(holding(), 0, "slot still held after the whole record");
+    assert!(sent < record.len(), "{sent} of {} bytes", record.len());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_sender_that_leaves_mid_ask_gets_no_answer() {
+    let fx = start(false, |_| {});
+    for chunked in [false, true] {
+        let mut c = connect(&fx, false);
+        let answer = leave_mid_request(
+            &mut c,
+            "/Ask",
+            "application/octet-stream",
+            &ask_body(None)[..20],
+            chunked,
+        );
+        // Not "400 request body read failed": nothing was wrong with it.
+        assert_eq!(String::from_utf8_lossy(&answer), "", "chunked={chunked}");
+    }
+    let mut c = connect(&fx, false);
+    assert_eq!(post(&mut c, "/Ask", &ask_body(None)).0, 200);
 }

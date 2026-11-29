@@ -69,6 +69,9 @@ exit 0
         self.broadcom.mkdir(parents=True)
         (self.broadcom / "vendor").write_text("0x14e4\n")
         (self.broadcom / "class").write_text("0x028000\n")
+        self.devicetree = tmp / "sys" / "firmware" / "devicetree" / "base" / "compatible"
+        self.devicetree.parent.mkdir(parents=True)
+        self.devicetree.write_bytes(b"apple,j293\0apple,t8103\0apple,arm-platform\0")
         self.backend(None)
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("OMDROP_IMPLEMENTATION", "CORE_INSTALLED", "CORE_REPO",
@@ -79,6 +82,9 @@ exit 0
                         XDG_CACHE_HOME=str(tmp / ".cache"),
                         OMDROP_SYSFS=str(tmp / "sys"),
                         OMDROP_CORE="/nonexistent",
+                        # No backend hooks unless a test installs them: the
+                        # default, /usr/lib/omdrop/radio, is this machine's.
+                        OMDROP_HOOKS=str(tmp / "no-hooks"),
                         OMDROP_DISCOVERABLE=str(self.bin / "omdrop-discoverable"))
 
     def command(self, name, body):
@@ -91,6 +97,19 @@ exit 0
 
     def no_broadcom(self):
         (self.broadcom / "vendor").write_text("0x8086\n")
+
+    def intel_mac(self):
+        # Broadcom Wi-Fi, but no Apple Silicon device tree.
+        self.devicetree.unlink()
+
+    def owl_with_hooks(self):
+        # omdrop-owl 0.4.0 and later: core's hooks beside its helper.
+        self.backend("owl")
+        radio = Path(self.tmp.name) / "radio"
+        radio.mkdir(exist_ok=True)
+        (radio / "probe").write_text("#!/bin/sh\nexit 0\n")
+        (radio / "probe").chmod(0o755)
+        self.env["OMDROP_HOOKS"] = str(radio)
 
     def omdrop(self, *args):
         return subprocess.run([OMDROP, *args], env=self.env, capture_output=True, text=True)
@@ -106,10 +125,13 @@ exit 0
 
     # --- doctor ---------------------------------------------------------------
 
-    def test_core_is_offered_on_broadcom_and_never_blocks(self):
-        for backend in (None, "awdl"):
+    def test_core_is_offered_where_the_backend_runs_it_and_never_blocks(self):
+        for backend in (None, "awdl", "owl"):
             with self.subTest(backend=backend):
-                self.backend(backend)
+                if backend == "owl":
+                    self.owl_with_hooks()
+                else:
+                    self.backend(backend)
                 doctor = self.doctor()
                 self.assertEqual([o["id"] for o in doctor["offers"]], ["core"], doctor)
                 self.assertIn("omdrop install-core", doctor["offers"][0]["say"])
@@ -121,13 +143,20 @@ exit 0
         self.assertTrue(doctor["ready"], doctor)
         self.assertTrue(doctor["offers"], doctor)
 
-    def test_core_is_not_offered_where_it_is_untested(self):
+    def test_core_is_not_offered_where_the_backend_cannot_run_it(self):
+        # omdrop-owl before 0.4.0 has no hooks, so core would get no commands.
         self.backend("owl")
+        self.assertEqual(self.doctor()["offers"], [])
+        self.owl_with_hooks()
+        self.backend("owl", hardware=False)
         self.assertEqual(self.doctor()["offers"], [])
         self.backend("awdl", hardware=False)
         self.assertEqual(self.doctor()["offers"], [])
         self.backend(None)
         self.no_broadcom()
+        self.assertEqual(self.doctor()["offers"], [])
+        self.broadcom.joinpath("vendor").write_text("0x14e4\n")
+        self.intel_mac()
         self.assertEqual(self.doctor()["offers"], [])
 
     def test_core_is_not_offered_to_someone_who_chose_python(self):
@@ -193,7 +222,7 @@ exit 0
                         doctor["offers"][0]["say"])
 
     def test_core_without_hooks_on_another_backend_offers_nothing(self):
-        # omdrop-owl has no hooks yet, and that isn't the user's to fix.
+        # A backend with no hooks, which isn't the user's to fix.
         self.backend("owl")
         self.old_core(owner="omdrop", hooks=False)
         self.assertEqual(self.doctor()["offers"], [])
@@ -242,6 +271,13 @@ exit 0
         cache = Path(self.env["XDG_CACHE_HOME"]) / "omdrop" / "omdrop-core"
         self.assertIn(f"BUILDDIR={cache}/build PKGDEST={cache} ", builds[0])
         self.assertNotIn("pacman -S", out)
+
+    def test_it_builds_core_beside_omdrop_owls_hooks(self):
+        self.owl_with_hooks()
+        self.no_broadcom()
+        code, out = self.install()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(re.findall(r"^.*\bmakepkg\b.*$", out, re.M)), 1, out)
 
     def test_a_repository_with_this_version_or_newer_is_used_instead(self):
         for repo in (core_wanted(), "99.0.0-1"):
@@ -315,15 +351,19 @@ exit 0
         self.assertNotIn("makepkg", out)
 
     def test_it_refuses_where_core_is_untested(self):
-        for setup in ("owl", "awdl-no-hardware", "no-broadcom"):
+        for setup in ("owl", "awdl-no-hardware", "no-broadcom", "intel-mac"):
             with self.subTest(setup=setup):
                 if setup == "owl":
                     self.backend("owl")
                 elif setup == "awdl-no-hardware":
                     self.backend("awdl", hardware=False)
-                else:
+                elif setup == "no-broadcom":
                     self.backend(None)
                     self.no_broadcom()
+                else:
+                    self.backend(None)
+                    (self.broadcom / "vendor").write_text("0x14e4\n")
+                    self.intel_mac()
                 code, out = self.install()
                 self.assertNotEqual(code, 0, out)
                 self.assertNotIn("makepkg", out)

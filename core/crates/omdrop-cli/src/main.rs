@@ -8,7 +8,7 @@
 //!
 //! The panel holds no state of its own. It shells out to this command for
 //! every action and reads `omdrop status --json`, `peers --json` and
-//! `peers --json -n --stream`, whose bytes are unchanged from the bash
+//! `peers --json -n --stream`, whose format is unchanged from the bash
 //! version this replaces, as is every subcommand, message and exit status.
 
 #[macro_use]
@@ -18,6 +18,7 @@ mod ctx;
 mod driver;
 mod identity;
 mod links;
+mod names;
 mod pick;
 mod proc;
 mod send;
@@ -47,6 +48,7 @@ const USAGE: &str = r#"omdrop -- send and receive files with nearby Apple device
                     off; --force stops anyway
   toggle            off if receiving, on if not
   status [--json]   receiving or not, time left, the name Macs see
+  received [--json] the five newest files that arrived since login
   send [NAME] FILE...|URL...
                     send files to a nearby Apple device, as one transfer
                     it accepts once, or send http/https links. A .webloc or
@@ -183,7 +185,9 @@ fn main() {
         "firewall" => driver::cmd_firewall(&s),
         "act" => links::cmd_act(rest),
         "watch" => links::cmd_watch(&s),
+        "resume" => window::cmd_resume(),
         "handle" => links::cmd_handle(rest),
+        "received" => links::cmd_received(rest),
         identity::IDENTITY_SUBCOMMAND => identity::cmd_identity_child(&s),
         "-V" | "--version" | "version" => cmd_version(),
         "-h" | "--help" | "help" => {

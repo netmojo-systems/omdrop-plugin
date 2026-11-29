@@ -7,6 +7,8 @@
 //!   TLS connection, and a swapped-out reader once made the keep-alive loop see
 //!   EOF.
 //! - `/Upload` arrives as `application/x-dvzip` and is decoded while it streams.
+//!   iOS 16 labels the same compressed archive `application/x-cpio`
+//!   (plugin #40); that body is decoded alike.
 //!
 //! Anything else POSTed is answered 400, GET and HEAD a bare 200, and every
 //! other method 501. One thread per connection, because sharingd opens several
@@ -86,6 +88,8 @@ pub struct ConnLimits {
     pub head_deadline: Duration,
     /// How long a read waits for any byte before the request is given up.
     pub idle_timeout: Duration,
+    /// An upload's grace before its minimum read rate applies.
+    pub body_grace: Duration,
     pub upload_wait: Duration,
     pub upload_step: Duration,
     pub drain_quiet: Duration,
@@ -99,6 +103,7 @@ impl Default for ConnLimits {
             max_per_peer: MAX_CONNECTIONS_PER_PEER,
             head_deadline: HEAD_DEADLINE,
             idle_timeout: READ_IDLE_TIMEOUT,
+            body_grace: Duration::from_secs_f64(http::INITIAL_READ_SECONDS),
             upload_wait: UPLOAD_WAIT,
             upload_step: UPLOAD_STEP,
             drain_quiet: DRAIN_QUIET,
@@ -109,7 +114,8 @@ impl Default for ConnLimits {
 
 /// A connection's socket. Each read waits at most the idle timeout for
 /// data, or the override while one is set, and while a deadline is set (the
-/// TLS handshake, a request head) no longer than what is left of it.
+/// TLS handshake, a request head, an upload's body rate) no longer than what
+/// is left of it.
 pub struct Sock {
     inner: TcpStream,
     idle: Duration,
@@ -117,6 +123,9 @@ pub struct Sock {
     /// that holds the connection (an upload's [`Patience`]) can set it.
     wait: Arc<AtomicU64>,
     deadline: Option<Instant>,
+    /// The body's rate deadline, as [`BodyDeadline`] stores it; 0 for none.
+    body: Arc<AtomicU64>,
+    epoch: Instant,
     timeout: Option<Duration>,
 }
 
@@ -127,13 +136,47 @@ impl Sock {
             idle,
             wait: Arc::new(AtomicU64::new(0)),
             deadline: None,
+            body: Arc::new(AtomicU64::new(0)),
+            epoch: Instant::now(),
             timeout: None,
+        }
+    }
+
+    /// Where an upload publishes its body deadline to this socket.
+    fn body_deadline(&self) -> BodyDeadline {
+        BodyDeadline {
+            cell: Arc::clone(&self.body),
+            epoch: self.epoch,
         }
     }
 
     /// Override the idle wait (`Some`) or restore it (`None`).
     fn set_wait(&self, wait: Option<Duration>) {
         set_wait(&self.wait, wait);
+    }
+}
+
+/// Sets a [`Sock`]'s body deadline, and clears it when dropped so the next
+/// request on the connection does not inherit it.
+struct BodyDeadline {
+    cell: Arc<AtomicU64>,
+    epoch: Instant,
+}
+
+impl BodyDeadline {
+    fn set(&self, at: Instant) {
+        // Microseconds past the socket's epoch, plus one so 0 still means none.
+        let us = at.saturating_duration_since(self.epoch).as_micros();
+        self.cell.store(
+            u64::try_from(us).unwrap_or(u64::MAX - 1) + 1,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+impl Drop for BodyDeadline {
+    fn drop(&mut self) {
+        self.cell.store(0, Ordering::Relaxed);
     }
 }
 
@@ -150,7 +193,15 @@ impl Read for Sock {
             0 => self.idle,
             ms => Duration::from_millis(ms),
         };
-        let wait = match self.deadline {
+        let body = match self.body.load(Ordering::Relaxed) {
+            0 => None,
+            us => Some(self.epoch + Duration::from_micros(us - 1)),
+        };
+        let deadline = match (self.deadline, body) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let wait = match deadline {
             None => base,
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -202,6 +253,8 @@ pub struct Settings {
     pub known_senders_path: PathBuf,
     pub min_free_bytes: u64,
     pub limits: ConnLimits,
+    /// Connections that arrive on any other interface are refused.
+    pub iface: String,
 }
 
 pub struct Server {
@@ -211,6 +264,8 @@ pub struct Server {
     live: Mutex<HashMap<u64, Live>>,
     next_id: AtomicU64,
     uploads: AtomicUsize,
+    /// Held by a links Ask from its budget check through its last write.
+    links: Mutex<()>,
 }
 
 /// The peer's address as Python printed it: link-local with its zone.
@@ -233,6 +288,13 @@ fn host(addr: &SocketAddr) -> String {
         SocketAddr::V6(v6) => v6.ip().to_string(),
         SocketAddr::V4(v4) => v4.ip().to_string(),
     }
+}
+
+/// A sender that left mid-request: logged, as the Python receiver logs it
+/// (plugin #39), and the connection closed without an answer it can't read.
+fn peer_disconnected(req: &Request, reason: &str) -> Flow {
+    info!("{} peer disconnected: {reason}", req.path);
+    Flow::Close
 }
 
 fn set_reset_on_close(sock: &TcpStream) {
@@ -317,6 +379,25 @@ impl ReceiveBudget {
     }
 }
 
+/// The longest URL a `links` Ask may have stored. Browsers handle a few
+/// kilobytes; a longer item is skipped like a non-http one.
+pub const MAX_LINK_URL_BYTES: usize = 8192;
+/// What each stored link costs against the receive budget beyond its own
+/// bytes: the filesystem block a small file takes.
+const LINK_FILE_OVERHEAD: u64 = 4096;
+
+/// The bytes [`store_link`] writes for `url`.
+fn link_file(url: &str) -> String {
+    format!("[InternetShortcut]\nURL={url}\n")
+}
+
+/// What storing `urls` costs against a [`ReceiveBudget`].
+fn links_cost(urls: &[&str]) -> u64 {
+    urls.iter()
+        .map(|u| link_file(u).len() as u64 + LINK_FILE_OVERHEAD)
+        .sum()
+}
+
 /// The URL a `links` Ask carries, stored in `dest` as an inert `.url`
 /// shortcut; returns the stored name. INI form (`[InternetShortcut]`) because
 /// it is plain text, needs no execute bit, and is what browsers and file
@@ -345,7 +426,7 @@ pub fn store_link(url: &str, dest: &Path) -> io::Result<String> {
         base.pop();
     }
     let (name, mut file) = open_new(dest, &format!("{base}.url"))?;
-    file.write_all(format!("[InternetShortcut]\nURL={url}\n").as_bytes())?;
+    file.write_all(link_file(url).as_bytes())?;
     Ok(name)
 }
 
@@ -367,29 +448,28 @@ pub fn transfer_label(header: &str) -> String {
     }
 }
 
-/// Longest list of stored names on one log line. 512 names of 255 bytes
-/// would pass journald's 48 KiB `LineMax`, which splits a line; the watcher
-/// takes each `stored` line on its own, so the list is spread over several.
-const MAX_STORED_LINE_BYTES: usize = 16 * 1024;
-
-/// The stored names, joined with `, ` into lines of at most
-/// [`MAX_STORED_LINE_BYTES`].
-pub fn stored_lines(names: &[String]) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for name in names {
-        if !line.is_empty() && line.len() + 2 + name.len() > MAX_STORED_LINE_BYTES {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push_str(", ");
-        }
-        line.push_str(name);
+/// The records naming what an upload stored, as `omdrop watch` reads them:
+/// `upload TID: stored ` for none, `upload TID: stored NAME` for one, and
+/// one `upload TID (K/N): stored NAME` per file, K = 1..N, in order, for
+/// more. One name per record: names joined with `, ` were ambiguous, since a
+/// name may hold `, ` itself, and a file named `a.png, b.txt` beside an
+/// `a.png` had the watcher announce `a.png`. `(K/N)` sits where no file name
+/// can, between the TID (no spaces) and the colon, and tells the watcher
+/// which record completes the transfer: a `--once` window closes only after
+/// the last. A record is at most a 255-byte name (log-escaped) and its
+/// prefix, well under the log's cap. The Python receiver writes the same
+/// records.
+pub fn stored_records(tid: &str, names: &[String]) -> Vec<String> {
+    let n = names.len();
+    if n <= 1 {
+        let name = names.first().map_or("", String::as_str);
+        return vec![format!("upload {tid}: stored {name}")];
     }
-    if !line.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-    lines
+    names
+        .iter()
+        .enumerate()
+        .map(|(k, name)| format!("upload {tid} ({}/{n}): stored {name}", k + 1))
+        .collect()
 }
 
 /// `str()` of a plist value, as the Python receiver's f-strings printed it.
@@ -548,6 +628,7 @@ impl Server {
             live: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             uploads: AtomicUsize::new(0),
+            links: Mutex::new(()),
         }
     }
 
@@ -563,6 +644,23 @@ impl Server {
                     continue;
                 }
             };
+            // The socket is the IPv6 wildcard, so refuse what came in on any
+            // other interface before it reaches TLS.
+            let arrived = match sock.local_addr() {
+                Ok(SocketAddr::V6(local)) => {
+                    omdrop_proto::net::arrived_on(&local, &self.settings.iface)
+                }
+                _ => false,
+            };
+            if !arrived {
+                warning!(
+                    "refusing [{}]:{}: it did not arrive on {}",
+                    host(&peer),
+                    peer.port(),
+                    self.settings.iface
+                );
+                continue;
+            }
             // A connection that opens and then carries no request is the
             // signature of a sender that gave up or a TLS handshake we lost,
             // invisible in the request log.
@@ -983,6 +1081,7 @@ impl Conn<'_> {
             Err(BodyError::Timeout(_)) => {
                 return self.reject(io, req, 408, "request body read timed out");
             }
+            Err(BodyError::ConnectionLost(m)) => return Ok(peer_disconnected(req, &m)),
             Err(e) => return self.reject(io, req, e.status(), &e.to_string()),
         };
         debug!("buffered bounded {}-byte body for {}", body.len(), req.path);
@@ -1135,6 +1234,7 @@ impl Conn<'_> {
         // Everyone mode any device in range could make this machine visit an
         // arbitrary URL. A file the user clicks is all we offer.
         if types.iter().any(|t| t == "links") {
+            let mut urls: Vec<&str> = Vec::new();
             for item in items {
                 let url = match item.as_string() {
                     Some(u) if u.starts_with("http://") || u.starts_with("https://") => u,
@@ -1160,6 +1260,40 @@ impl Conn<'_> {
                     );
                     continue;
                 }
+                if url.len() > MAX_LINK_URL_BYTES {
+                    let shown = py_repr(url);
+                    warning!(
+                        "ask: ignoring item longer than {MAX_LINK_URL_BYTES} bytes {}",
+                        shown.chars().take(80).collect::<String>()
+                    );
+                    continue;
+                }
+                urls.push(url);
+            }
+            // The links are the whole transfer, so they get the budget an
+            // upload would: nothing is stored unless all of them fit. The
+            // check and the writes are one step across connections: two
+            // Asks checked against the same free bytes could together write
+            // past MIN_FREE_BYTES. Writing a few small files is quick.
+            let _reserving = (!urls.is_empty())
+                .then(|| self.server.links.lock().unwrap_or_else(|e| e.into_inner()));
+            if !urls.is_empty() {
+                let s = self.settings();
+                let cost = links_cost(&urls);
+                match ReceiveBudget::of(&s.dest, s.max_receive_percent, s.min_free_bytes) {
+                    Ok(Ok(b)) if cost <= b.byte_limit => {}
+                    Ok(Ok(b)) => {
+                        let reason = format!(
+                            "links need {cost} bytes; {}% of {} free bytes allows {}",
+                            b.percent, b.free_bytes, b.byte_limit
+                        );
+                        return self.reject(io, req, 507, &reason);
+                    }
+                    Ok(Err(e)) => return self.reject(io, req, 507, &e),
+                    Err(e) => return self.reject(io, req, 507, &format!("storage failed: {e}")),
+                }
+            }
+            for url in urls {
                 match store_link(url, &self.settings().dest) {
                     Ok(stored) => info!("link stored as {stored} -> {url}"),
                     // Answering 200 would tell the sender a lost link arrived.
@@ -1199,7 +1333,7 @@ impl Conn<'_> {
             .unwrap_or_default()
             .trim()
             .to_lowercase();
-        if ctype != "application/x-dvzip" {
+        if ctype != "application/x-dvzip" && ctype != "application/x-cpio" {
             return self.reject(
                 io,
                 req,
@@ -1233,7 +1367,7 @@ impl Conn<'_> {
         {
             http::write_response(io.get_mut(), 100, &[], b"")?;
         }
-        let mut deadline = ReadDeadline::new();
+        let mut deadline = ReadDeadline::with_grace(s.limits.body_grace);
         let limits = ExtractLimits {
             byte_limit: budget.byte_limit,
             max_members: MAX_ARCHIVE_MEMBERS,
@@ -1244,13 +1378,16 @@ impl Conn<'_> {
         let wait_cell = Arc::clone(&io.get_mut().sock.wait);
         let set_upload_wait = |w: Option<Duration>| set_wait(&wait_cell, w);
         let archive_whole = || progress.whole();
-        let mut body =
-            BodyReader::new(io, plan, budget.byte_limit, &mut deadline).with_patience(Patience {
+        let body_deadline = io.get_mut().sock.body_deadline();
+        let publish = |at: Instant| body_deadline.set(at);
+        let mut body = BodyReader::new(io, plan, budget.byte_limit, &mut deadline)
+            .with_patience(Patience {
                 step,
                 limit: s.limits.idle_timeout,
                 set_wait: &set_upload_wait,
                 is_complete: &archive_whole,
-            });
+            })
+            .with_deadline_hook(&publish);
         let result = archive::extract(&mut body, &s.dest, &limits, &PARTIALS, &progress);
         // The Python receiver read the whole body before decoding it, so the
         // sender always got to read its answer. A stream decoded as it arrives
@@ -1263,6 +1400,8 @@ impl Conn<'_> {
             let _ = io::copy(&mut body, &mut io::sink());
         }
         let wire = body.total();
+        // The body is read: what follows, including the drain, is not held to its rate.
+        drop(body_deadline);
         let failure = match result {
             Ok(done) => {
                 if done.unterminated {
@@ -1280,8 +1419,8 @@ impl Conn<'_> {
                     done.decoded_bytes,
                     py_bytes_repr(&done.magic)
                 );
-                for names in stored_lines(&done.names) {
-                    info!("upload {tid}: stored {names}");
+                for record in stored_records(&tid, &done.names) {
+                    info!("{record}");
                 }
                 // A finished transfer ends its connection (plugin #69): an
                 // iPhone stays on "Sending" while the connection is open, so
@@ -1337,6 +1476,17 @@ impl Conn<'_> {
                         ),
                     )
                 }
+                // The sender left mid-upload: no answer can reach it, and it is
+                // not a storage failure. The partial files and the upload slot
+                // were released when extract and the slot guard returned.
+                Ok(BodyError::ConnectionLost(m)) => Ok(peer_disconnected(
+                    req,
+                    &format!(
+                        "upload {tid}: {m}; {} HTTP body/framing bytes read in {:.1} s",
+                        deadline.transferred(),
+                        deadline.elapsed().as_secs_f64()
+                    ),
+                )),
                 Ok(e) => self.reject(io, req, e.status(), &e.to_string()),
                 Err(e) => self.reject(io, req, 507, &format!("storage failed: {e}")),
             },
