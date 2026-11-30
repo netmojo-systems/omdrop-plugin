@@ -250,8 +250,9 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
 /// The receiver's unit runs in the plugin's directory, which ships this sound.
 const CHIME: &str = "share/sounds/request.wav";
 
-/// Sound the request, as a Mac does. A missing player or sound loses only the chime.
-fn chime() {
+/// Sound a request, or an arrival nobody was asked about, as a Mac does. A
+/// missing player or sound loses only the chime.
+pub fn chime() {
     let Ok(sound) = std::env::current_dir().map(|dir| dir.join(CHIME)) else {
         return;
     };

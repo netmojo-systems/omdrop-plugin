@@ -1359,12 +1359,17 @@ impl Conn<'_> {
                     Err(e) => return self.reject(io, req, 507, &format!("storage failed: {e}")),
                 }
             }
+            let stored_any = !urls.is_empty();
             for url in urls {
                 match store_link(url, &self.settings().dest) {
                     Ok(stored) => info!("link stored as {stored} -> {url}"),
                     // Answering 200 would tell the sender a lost link arrived.
                     Err(e) => return self.reject(io, req, 507, &format!("storage failed: {e}")),
                 }
+            }
+            // An asked-about transfer already chimed with its prompt.
+            if stored_any && !needs_approval {
+                crate::approval::chime();
             }
         }
         let s = self.settings();
@@ -1498,6 +1503,9 @@ impl Conn<'_> {
                 );
                 for record in stored_records(&tid, &done.names) {
                     info!("{record}");
+                }
+                if !approved && !done.names.is_empty() {
+                    crate::approval::chime();
                 }
                 // A finished transfer ends its connection (plugin #69): an
                 // iPhone stays on "Sending" while the connection is open, so
