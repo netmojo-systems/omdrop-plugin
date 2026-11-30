@@ -226,6 +226,7 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
             Ok(closed) => closed,
             Err(e) => return Outcome::Failed(format!("D-Bus session: {e}")),
         };
+        chime();
         prompt_watching(
             &backend,
             &description(ask),
@@ -235,6 +236,7 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
             &mut |id| closed.closed(id),
         )
     } else {
+        chime();
         prompt(
             &backend,
             &description(ask),
@@ -242,6 +244,38 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
             cancelled,
             &receive_answer::directory(),
         )
+    }
+}
+
+/// The receiver's unit runs in the plugin's directory, which ships this sound.
+const CHIME: &str = "share/sounds/request.wav";
+
+/// Sound the request, as a Mac does. A missing player or sound loses only the chime.
+fn chime() {
+    let Ok(sound) = std::env::current_dir().map(|dir| dir.join(CHIME)) else {
+        return;
+    };
+    if !sound.is_file() {
+        return;
+    }
+    for player in ["pw-play", "paplay"] {
+        match Command::new(player)
+            .arg(&sound)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+                return;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                warning!("request sound: {player}: {e}");
+                return;
+            }
+        }
     }
 }
 

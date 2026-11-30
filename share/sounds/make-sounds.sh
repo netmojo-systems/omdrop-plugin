@@ -24,10 +24,18 @@ ffmpeg -hide_banner -loglevel error -y -f lavfi \
   -ac 1 -ar 22050 -c:a pcm_s16le -map_metadata -1 -fflags +bitexact \
   "$work/blip.wav"
 
+# The Ask to receive prompt: two rising bell notes, unlike any radar sound.
+ffmpeg -hide_banner -loglevel error -y -f lavfi \
+  -i 'aevalsrc=0.24*(sin(2*PI*880*t)*exp(-6*t)*min(1\,t/0.005)+gt(t\,0.15)*sin(2*PI*1318.5*(t-0.15))*exp(-6*(t-0.15))*min(1\,(t-0.15)/0.005)):s=22050:d=0.9' \
+  -af 'afade=t=out:st=0.7:d=0.2' \
+  -ac 1 -ar 22050 -c:a pcm_s16le -map_metadata -1 -fflags +bitexact \
+  "$work/request.wav"
+
 for band in 1 2 3 4 5; do
   mv -- "$work/contact-$band.wav" "$out/contact-$band.wav"
 done
 mv -- "$work/blip.wav" "$out/blip.wav"
+mv -- "$work/request.wav" "$out/request.wav"
 # Obsolete once-per-revolution tone; no live component references it.
 rm -f -- "$out/ping.wav"
-printf 'Generated contact-1.wav through contact-5.wav and blip.wav in %s\n' "$out"
+printf 'Generated contact-1.wav through contact-5.wav, blip.wav and request.wav in %s\n' "$out"
