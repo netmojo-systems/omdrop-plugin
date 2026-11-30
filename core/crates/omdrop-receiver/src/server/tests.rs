@@ -1496,7 +1496,7 @@ fn receive_approval_declines_files_and_links_before_any_disk_write() {
     let fx = approval_fixture(false);
     assert_eq!(
         post(&mut connect(&fx, false), "/Ask", &ask_body(None)).0,
-        403
+        401
     );
     assert_eq!(
         post(
@@ -1505,7 +1505,7 @@ fn receive_approval_declines_files_and_links_before_any_disk_write() {
             &links_ask(&["https://example.com/"])
         )
         .0,
-        403
+        401
     );
     assert_eq!(
         upload(&mut connect(&fx, false), &dvzip(&[("bypass.txt", b"no")])),

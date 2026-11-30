@@ -1291,7 +1291,8 @@ impl Conn<'_> {
             // peer while its user is deciding. Other requests remain evictable.
             self.server.set_waiting(self.id, false);
             if !(self.server.approver)(&ask, &|| peer_gone(&io.get_ref().sock.inner)) {
-                return self.reject(io, req, 403, "receive request not accepted");
+                // 401, as a Mac declines: an iPhone keeps "Waiting…" on a 403.
+                return self.reject(io, req, 401, "receive request not accepted");
             }
         }
         // A `links` transfer is Ask-only: with SUPPORTS_URL advertised, iOS
