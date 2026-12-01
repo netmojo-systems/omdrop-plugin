@@ -50,7 +50,9 @@ fn description(ask: &Dictionary) -> String {
             .filter(|url| {
                 (url.starts_with("https://") || url.starts_with("http://"))
                     && url.len() <= crate::server::MAX_LINK_URL_BYTES
-                    && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                    && !url
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
             })
             .collect();
         let names: Vec<String> = urls
@@ -257,6 +259,14 @@ const CHIME: &str = "share/sounds/request.wav";
 /// Sound a request, or an arrival nobody was asked about, as a Mac does. A
 /// missing player or sound loses only the chime.
 pub fn chime() {
+    static PLAYING: std::sync::Mutex<Option<Child>> = std::sync::Mutex::new(None);
+    let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    // One player at a time: a wedged sound server must not let senders pile up processes.
+    if let Some(child) = playing.as_mut()
+        && matches!(child.try_wait(), Ok(None))
+    {
+        return;
+    }
     let Ok(sound) = std::env::current_dir().map(|dir| dir.join(CHIME)) else {
         return;
     };
@@ -271,8 +281,8 @@ pub fn chime() {
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(mut child) => {
-                std::thread::spawn(move || child.wait());
+            Ok(child) => {
+                *playing = Some(child);
                 return;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -611,6 +621,7 @@ fn omarchy_notify(
     command
         .args([
             "--user",
+            "--timeout=2s",
             "--",
             "call",
             "org.freedesktop.Notifications",

@@ -1284,8 +1284,12 @@ impl Conn<'_> {
                     "mixed file and link requests are not supported in Ask First mode",
                 );
             }
-            let Ok(_prompt) = self.server.consent_prompt.try_lock() else {
-                return self.reject(io, req, 503, "another receive request is pending");
+            let _prompt = match self.server.consent_prompt.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return self.reject(io, req, 503, "another receive request is pending");
+                }
             };
             // One bounded interactive request must not be evicted as an idle
             // peer while its user is deciding. Other requests remain evictable.
@@ -1323,6 +1327,15 @@ impl Conn<'_> {
                     let shown = py_repr(url);
                     warning!(
                         "ask: ignoring item with control characters or spaces {}",
+                        shown.chars().take(80).collect::<String>()
+                    );
+                    continue;
+                }
+                // Browsers read `\` as `/`, so the host the prompt shows would not be the one opened.
+                if url.contains('\\') {
+                    let shown = py_repr(url);
+                    warning!(
+                        "ask: ignoring item with a backslash {}",
                         shown.chars().take(80).collect::<String>()
                     );
                     continue;

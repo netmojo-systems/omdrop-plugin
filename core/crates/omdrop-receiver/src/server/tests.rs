@@ -924,6 +924,14 @@ fn links_with_spaces_are_not_stored() {
     assert!(fx.files().is_empty());
 }
 
+#[test]
+fn links_with_a_backslash_are_not_stored() {
+    let fx = start(false, |_| {});
+    let ask = links_ask(&["https://evil.example\\@trusted.example/x"]);
+    assert_eq!(post(&mut connect(&fx, false), "/Ask", &ask).0, 200);
+    assert!(fx.files().is_empty());
+}
+
 fn links_ask(urls: &[&str]) -> Vec<u8> {
     let mut d = Dictionary::new();
     d.insert(
