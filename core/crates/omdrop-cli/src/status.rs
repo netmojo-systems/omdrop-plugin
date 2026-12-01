@@ -728,7 +728,7 @@ pub fn cmd_receive_mode(args: &[String]) -> i32 {
 /// Called only by a desktop action. A late reply cannot recreate a request.
 pub fn cmd_receive_answer(args: &[String]) -> i32 {
     if args.len() != 2 {
-        die("usage: omdrop receive-answer TOKEN accept|decline");
+        die("usage: omdrop receive-answer TOKEN accept|decline|click");
     }
     if let Err(e) = omdrop_proto::receive_answer::send(
         &omdrop_proto::receive_answer::directory(),

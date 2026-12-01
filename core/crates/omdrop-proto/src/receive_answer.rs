@@ -49,10 +49,10 @@ pub fn socket_path(directory: &Path, token: &str) -> io::Result<PathBuf> {
 }
 
 pub fn send(directory: &Path, token: &str, answer: &str) -> io::Result<()> {
-    if !matches!(answer, "accept" | "decline") {
+    if !matches!(answer, "accept" | "decline" | "click") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "expected accept or decline",
+            "expected accept, decline or click",
         ));
     }
     private_directory(directory, false)?;

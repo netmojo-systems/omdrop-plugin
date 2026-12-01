@@ -306,22 +306,31 @@ impl Reply {
         reply.socket.set_nonblocking(true)?;
         Ok(reply)
     }
-    /// The button's answer, `None` while there is none yet.
-    fn answer(&self) -> Option<Outcome> {
+    /// What arrived on the reply socket, `None` while nothing has.
+    fn answer(&self) -> Option<Answer> {
         let mut bytes = [0u8; 16];
         loop {
             return match self.socket.recv(&mut bytes) {
                 Ok(n) => Some(match &bytes[..n] {
-                    b"accept" => Outcome::Accepted,
-                    b"decline" => Outcome::Declined,
-                    _ => Outcome::Failed("malformed answer on the reply socket".into()),
+                    b"accept" => Answer::Done(Outcome::Accepted),
+                    b"decline" => Answer::Done(Outcome::Declined),
+                    b"click" => Answer::CardClicked,
+                    _ => Answer::Done(Outcome::Failed(
+                        "malformed answer on the reply socket".into(),
+                    )),
                 }),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => Some(Outcome::Failed(format!("reply socket: {e}"))),
+                Err(e) => Some(Answer::Done(Outcome::Failed(format!("reply socket: {e}")))),
             };
         }
     }
+}
+
+enum Answer {
+    Done(Outcome),
+    /// The card's body was clicked; the shell closes the card right after.
+    CardClicked,
 }
 impl Drop for Reply {
     fn drop(&mut self) {
@@ -381,28 +390,35 @@ fn prompt_watching(
     } else {
         None
     };
-    let mut command = match backend {
-        Backend::Omarchy {
-            program,
-            answer_command,
-        } => {
-            let token = &reply.as_ref().expect("a native prompt has a reply").token;
-            let button = |label: &str, answer: &str| {
-                serde_json::json!({
-                    "label": label,
-                    "argv": [answer_command.to_string_lossy(), "receive-answer", token, answer],
-                })
+    let native_card = match (backend, &reply) {
+        (Backend::Omarchy { answer_command, .. }, Some(reply)) => {
+            let argv = |answer: &str| {
+                serde_json::json!([
+                    answer_command.to_string_lossy(),
+                    "receive-answer",
+                    reply.token,
+                    answer
+                ])
             };
-            let buttons =
-                serde_json::json!([button("Accept", "accept"), button("Decline", "decline")]);
-            omarchy_notify(
-                program,
-                0,
-                "AirDrop request",
-                description,
-                Some(&buttons.to_string()),
-            )
+            Some(Card {
+                buttons: serde_json::json!([
+                    {"label": "Accept", "argv": argv("accept")},
+                    {"label": "Decline", "argv": argv("decline")},
+                ])
+                .to_string(),
+                click: argv("click").to_string(),
+            })
         }
+        _ => None,
+    };
+    let mut command = match backend {
+        Backend::Omarchy { program, .. } => omarchy_notify(
+            program,
+            0,
+            "AirDrop request",
+            description,
+            native_card.as_ref(),
+        ),
         Backend::Standard { program } => {
             let mut command = Command::new(program);
             command.args([
@@ -439,6 +455,8 @@ fn prompt_watching(
     let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
     let mut closed_deadline = None;
+    let mut current_id = None;
+    let mut clicked_at: Option<Instant> = None;
     let outcome = loop {
         if !nonblocking {
             break Outcome::Failed("cannot read the notification helper without blocking".into());
@@ -452,18 +470,42 @@ fn prompt_watching(
         if let Err(e) = drain(&mut child, &mut output) {
             break Outcome::Failed(format!("notification helper output: {e}"));
         }
-        if let Some(answer) = reply.as_ref().and_then(Reply::answer) {
-            break answer;
+        match reply.as_ref().and_then(Reply::answer) {
+            Some(Answer::Done(outcome)) => break outcome,
+            Some(Answer::CardClicked) => clicked_at = Some(Instant::now()),
+            None => {}
         }
-        let id = notification_id(&output);
+        if current_id.is_none() {
+            current_id = notification_id(&output);
+        }
         if native && closed_deadline.is_none() {
-            match closed(id) {
+            match closed(current_id) {
                 // Omarchy also closes the toast when launching an action command.
                 // Give that in-flight one-use reply a short grace period; closing
                 // without a button never becomes an implicit acceptance.
                 Ok(true) => closed_deadline = Some(Instant::now() + ACTION_REPLY_GRACE),
                 Ok(false) => {}
                 Err(why) => break Outcome::Failed(why),
+            }
+        }
+        // A card click closes the card in the shell; only × or a button may end
+        // the request, so the same card is shown again.
+        if closed_deadline.is_some()
+            && clicked_at.is_some_and(|at| at.elapsed() < 4 * ACTION_REPLY_GRACE)
+            && let (Backend::Omarchy { program, .. }, Some(card)) = (backend, &native_card)
+        {
+            let mut again = omarchy_notify(program, 0, "AirDrop request", description, Some(card));
+            match again.stderr(Stdio::null()).output() {
+                Ok(out) if out.status.success() && notification_id(&out.stdout).is_some() => {
+                    current_id = notification_id(&out.stdout);
+                    closed_deadline = None;
+                    clicked_at = None;
+                    continue;
+                }
+                Ok(out) => {
+                    break Outcome::Failed(format!("showing the card again: {}", out.status));
+                }
+                Err(e) => break Outcome::Failed(format!("showing the card again: {e}")),
             }
         }
         if closed_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -498,7 +540,7 @@ fn prompt_watching(
     let _ = drain(&mut child, &mut output);
     // Native actions use one-use socket tokens, removed on every exit. A late
     // click cannot approve another transfer.
-    if let Some(id) = notification_id(&output) {
+    if let Some(id) = current_id.or_else(|| notification_id(&output)) {
         match backend {
             // The shell keeps a withdrawn card on screen, so an unanswered one is
             // rewritten in place without its buttons.
@@ -548,16 +590,22 @@ fn quietly(mut command: Command) {
         .status();
 }
 
+/// What a prompt card offers: its buttons, and the command a click on its body runs.
+struct Card {
+    buttons: String,
+    click: String,
+}
+
 /// A critical `omarchy-action` card, as `omarchy-notification-send` builds it,
-/// except that a click on the card runs only `true`: the shell then closes it
-/// (a dismissal, which declines), so only a button can answer. `replaces`
-/// rewrites an earlier card in place.
+/// except that a click on the card's body runs the card's own command instead
+/// of its first button. Without a card it is an ended request: no buttons, and
+/// a click that runs only `true`. `replaces` rewrites an earlier card in place.
 fn omarchy_notify(
     program: &Path,
     replaces: u32,
     summary: &str,
     body: &str,
-    buttons: Option<&str>,
+    card: Option<&Card>,
 ) -> Command {
     let mut command = Command::new(program);
     command
@@ -574,10 +622,11 @@ fn omarchy_notify(
         ])
         .arg(replaces.to_string())
         .args(["", summary, body, "0"])
-        .arg(if buttons.is_some() { "3" } else { "2" })
-        .args(["urgency", "y", "2", "omarchy-exec-argv", "s", r#"["true"]"#]);
-    if let Some(buttons) = buttons {
-        command.args(["omarchy-actions", "s", buttons]);
+        .arg(if card.is_some() { "3" } else { "2" })
+        .args(["urgency", "y", "2", "omarchy-exec-argv", "s"])
+        .arg(card.map_or(r#"["true"]"#, |c| c.click.as_str()));
+    if let Some(card) = card {
+        command.args(["omarchy-actions", "s", &card.buttons]);
     }
     command.arg("-1");
     command
@@ -1026,14 +1075,96 @@ mod tests {
                 "Accept first, so it is drawn on the left"
             );
             assert!(wire.contains("\nomarchy-action\n0\n"), "{wire}"); // passes DND
-            // A card click must not answer: it runs `true`, not the first button.
-            assert!(
-                wire.contains("\nomarchy-exec-argv\ns\n[\"true\"]\n"),
-                "{wire}"
+            // A card click must not answer: it reports the click, which only brings the card back.
+            let click = wire
+                .split_once("\nomarchy-exec-argv\ns\n")
+                .and_then(|(_, rest)| rest.lines().next())
+                .expect("card click on the wire");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(click).unwrap(),
+                serde_json::json!(["/installed/omdrop", "receive-answer", token, "click"])
             );
             assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0);
             std::fs::remove_file(&args).unwrap();
         }
+    }
+
+    #[test]
+    fn a_card_click_brings_the_card_back_and_a_button_still_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let args = dir.path().join("args");
+        let count = dir.path().join("count");
+        // Each card gets the next id: 7, then 8.
+        helper(
+            &path,
+            &format!(
+                "n=$(cat '{c}' 2>/dev/null || echo 6); n=$((n+1)); echo $n > '{c}'; printf 'u %s\\n' $n; printf '%s\\n' \"$@\" END >> '{a}'",
+                c = count.display(),
+                a = args.display()
+            ),
+        );
+        let backend = Backend::Omarchy {
+            program: path,
+            answer_command: PathBuf::from("/installed/omdrop"),
+        };
+        let requests = dir.path().join("requests");
+        let clicked = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let request =
+                scope.spawn(|| {
+                    prompt_watching(
+                        &backend,
+                        "test",
+                        Duration::from_secs(5),
+                        &|| false,
+                        &requests,
+                        // The shell closes card 7 once its body is clicked; card 8 stays.
+                        &mut |id| {
+                            Ok(id == Some(7) && clicked.load(std::sync::atomic::Ordering::SeqCst))
+                        },
+                    )
+                });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let token = loop {
+                if args.exists()
+                    && let Ok(entries) = std::fs::read_dir(&requests)
+                    && let Some(entry) = entries.flatten().next()
+                {
+                    break entry
+                        .path()
+                        .file_stem()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string();
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            receive_answer::send(&requests, &token, "click").unwrap();
+            clicked.store(true, std::sync::atomic::Ordering::SeqCst);
+            while std::fs::read_to_string(&args)
+                .unwrap()
+                .matches("\nEND\n")
+                .count()
+                < 2
+            {
+                assert!(Instant::now() < deadline, "the card was not shown again");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            receive_answer::send(&requests, &token, "accept").unwrap();
+            assert_eq!(request.join().unwrap(), Outcome::Accepted);
+        });
+        let wire = std::fs::read_to_string(&args).unwrap();
+        let calls: Vec<&str> = wire.split("\nEND\n").filter(|c| !c.is_empty()).collect();
+        assert_eq!(calls.len(), 2, "{wire}");
+        assert!(
+            calls[1].contains("\nomarchy-action\n0\n\nAirDrop request\ntest\n"),
+            "{}",
+            calls[1]
+        );
+        assert!(calls[1].contains("omarchy-actions"), "{}", calls[1]);
     }
 
     #[test]
