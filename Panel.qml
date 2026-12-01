@@ -571,8 +571,8 @@ Panel {
   // a change and move the slider under the hand that just set it.
   property string windowMode: ""
   function syncWindowToRunning(mode) {
-    // A hand on the slider outranks anything a poll has to say.
-    if (windowPicking) return
+    // A hand on the slider, or a choice waiting for the start, outranks a poll.
+    if (windowPicking || windowAfterStart) return
     if (mode === windowMode) return
     windowMode = mode
     var i
@@ -682,6 +682,7 @@ Panel {
       windowPicking = false
     }
     turningOn = !receiving
+    windowAfterStart = false
     busy = true
     lastError = ""
     toggleProc.running = true
@@ -696,8 +697,20 @@ Panel {
   // On release rather than on every drag position: each call re-arms the
   // window timer and rewrites the radio's deadline, and a drag across the
   // slider would otherwise fire one of those per stop it passes over.
+  //
+  // While turning on, the toggle already started with the earlier choice, so
+  // this one is applied once it has.
+  property bool windowAfterStart: false
   function rescheduleWindow() {
-    if (!receiving || busy || !usable) return
+    if (!usable) return
+    if (busy) {
+      windowAfterStart = turningOn
+      return
+    }
+    if (receiving) applyWindow()
+  }
+
+  function applyWindow() {
     windowMode = windowArg === "once" || windowArg === "forever" ? windowArg : "timed"
     lastError = ""
     rescheduleProc.command = [root.cli, "on", root.windowArg]
@@ -730,6 +743,7 @@ Panel {
       onStreamFinished: root.lastError = text.trim()
     }
     onExited: function(code) {
+      if (code !== 0) root.windowAfterStart = false
       root.busy = false
       if (code === 0) root.lastError = ""
       root.refreshStatus()
@@ -1340,7 +1354,11 @@ Panel {
       deviceName = s.name || ""
       downloadDir = s.dir || ""
       blockedReason = s.reason || ""
-      syncWindowToRunning(s.mode || "off")
+      // A choice made while turning on waits for the first status after the start: a start cancelled by `omdrop off` also exits 0.
+      var windowPending = windowAfterStart && !busy
+      if (windowPending) windowAfterStart = false
+      if (windowPending && receiving) applyWindow()
+      else syncWindowToRunning(s.mode || "off")
       if (!soundProc.running) soundOn = s.sound !== false
       if (!audienceProc.running) audience = s.visibility === "contacts" ? "contacts" : "everyone"
       senders = s.senders || 0
