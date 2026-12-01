@@ -1003,39 +1003,43 @@ impl Manifest {
         }
     }
 
-    /// Admit one regular-file member, or say why it was not in the request.
+    /// Admit one regular-file member, or say why it was not in the request. A
+    /// file is matched by its own name, which is what is stored: an iPhone
+    /// sending several wraps them in a folder of its own (`NSIRD_AirDrop_…`).
     /// `used` marks the file claims already taken: each names one member.
     fn admit(&self, path: &str, size: u64, used: &mut [bool]) -> Result<(), String> {
-        let mut rel = path;
-        while let Some(rest) = rel.strip_prefix("./").or_else(|| rel.strip_prefix('/')) {
-            rel = rest;
-        }
-        let (top, inner) = match rel.split_once('/') {
-            Some((top, inner)) => (top, Some(inner)),
-            None => (rel, None),
+        let parts: Vec<String> = path
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .map(|p| p.nfc().collect())
+            .collect();
+        let Some((name, folders)) = parts.split_last() else {
+            return Err(format!("{} names no file", py_repr(path)));
         };
-        let top: String = top.nfc().collect();
-        let refused = |why: &str| Err(format!("{} {why}", py_repr(path)));
+        if self
+            .claims
+            .iter()
+            .any(|c| c.directory && folders.contains(&c.name))
+        {
+            return Ok(());
+        }
         let mut named = false;
         for (claim, taken) in self.claims.iter().zip(used.iter_mut()) {
-            if claim.name != top {
+            if claim.directory || claim.name != *name {
                 continue;
             }
             named = true;
-            if claim.directory {
-                if inner.is_some_and(|i| !i.is_empty()) {
-                    return Ok(());
-                }
-            } else if inner.is_none() && !*taken && size <= claim.size {
+            if !*taken && size <= claim.size {
                 *taken = true;
                 return Ok(());
             }
         }
-        if named {
-            refused("does not match the file the accepted request named")
+        let why = if named {
+            "does not match the file the accepted request named"
         } else {
-            refused("was not in the accepted request")
-        }
+            "was not in the accepted request"
+        };
+        Err(format!("{} {why}", py_repr(path)))
     }
 }
 
@@ -1385,8 +1389,8 @@ mod tests {
         ]);
         let dest = tempfile::tempdir().unwrap();
         let ok = dvzip(&cpio(&[
-            ("./Folder/b.txt", b"B"),
-            ("./a.txt", b"A"),
+            ("./NSIRD_AirDrop_JDcWjq/Folder/b.txt", b"B"),
+            ("./NSIRD_AirDrop_JDcWjq/a.txt", b"A"),
             ("./._a.txt", b"appledouble"),
             ("caf\u{e9}.txt", b"C"),
         ]));
