@@ -15,6 +15,24 @@ use rustls::{ClientConnection, StreamOwned};
 
 use super::*;
 
+#[test]
+fn received_links_open_only_when_the_setting_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("open-links");
+    assert_eq!(open_links_setting(&path), OpenLinks::Never);
+    for (value, want) in [
+        ("always\n", OpenLinks::Always),
+        ("contacts\n", OpenLinks::Contacts),
+        ("never\n", OpenLinks::Never),
+        ("Always\n", OpenLinks::Never),
+        ("", OpenLinks::Never),
+        ("always contacts", OpenLinks::Never),
+    ] {
+        std::fs::write(&path, value).unwrap();
+        assert_eq!(open_links_setting(&path), want, "{value:?}");
+    }
+}
+
 fn self_signed(cn: &str) -> Identity {
     let dir = tempfile::tempdir().unwrap();
     let ok = std::process::Command::new("openssl")

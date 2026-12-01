@@ -179,6 +179,8 @@ struct StatusJson {
     visibility: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     receive_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_links: Option<String>,
     senders: usize,
 }
 
@@ -221,6 +223,7 @@ pub fn cmd_status(args: &[String]) -> i32 {
             sound: sound_on(),
             visibility: visibility().to_string(),
             receive_mode: ctx().receiver.as_ref().map(|_| receive_mode().to_string()),
+            open_links: ctx().receiver.as_ref().map(|_| open_links().to_string()),
             senders: sender_count(),
         };
         outln!("{}", py_json(&st));
@@ -709,20 +712,48 @@ pub fn cmd_receive_mode(args: &[String]) -> i32 {
     if ctx().receiver.is_none() {
         die("receive confirmation requires omdrop-core's Rust receiver");
     }
+    save_receiver_setting("receive-mode", &args[0], "receive mode");
+    0
+}
+
+/// The receiver treats anything else, or no file, as `never`.
+fn open_links() -> &'static str {
+    match std::fs::read_to_string(ctx().contacts_dir.join("open-links")).as_deref() {
+        Ok(value) if value.trim() == "always" => "always",
+        Ok(value) if value.trim() == "contacts" => "contacts",
+        _ => "never",
+    }
+}
+
+pub fn cmd_open_links(args: &[String]) -> i32 {
+    if args.is_empty() {
+        outln!("{}", open_links());
+        return 0;
+    }
+    if args.len() != 1 || !matches!(args[0].as_str(), "always" | "never" | "contacts") {
+        die("usage: omdrop open-links [always|never|contacts]");
+    }
+    if ctx().receiver.is_none() {
+        die("opening received links requires omdrop-core's Rust receiver");
+    }
+    save_receiver_setting("open-links", &args[0], "the open-links setting");
+    0
+}
+
+fn save_receiver_setting(file: &str, value: &str, what: &str) {
     if let Err(e) = std::fs::create_dir_all(&ctx().contacts_dir) {
         die(format!("could not create settings directory: {e}"));
     }
-    let path = ctx().contacts_dir.join("receive-mode");
+    let path = ctx().contacts_dir.join(file);
     if let Err(e) = crate::util::atomic_write(
         &path,
-        ".receive-mode.",
-        format!("{}\n", args[0]).as_bytes(),
+        &format!(".{file}."),
+        format!("{value}\n").as_bytes(),
         0o600,
     ) {
-        die(format!("could not save receive mode: {e}"));
+        die(format!("could not save {what}: {e}"));
     }
-    outln!("{}", args[0]);
-    0
+    outln!("{value}");
 }
 
 /// Called only by a desktop action. A late reply cannot recreate a request.
