@@ -99,7 +99,10 @@ pub fn web_url(u: &str) -> bool {
     if !(l.starts_with("http://") || l.starts_with("https://")) {
         return false;
     }
-    if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    // Browsers read `\` as `/`, so a backslash can hide the host a link really opens.
+    if u.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
         return false;
     }
     let rest = l.split_once("://").map_or("", |(_, r)| r);
@@ -1516,6 +1519,7 @@ mod tests {
             "https://example.com/a b",
             "https://",
             "https://e.x/\u{7}",
+            "https://evil.example\\@trusted.example/x",
         ] {
             assert!(!web_url(bad), "{bad}");
         }

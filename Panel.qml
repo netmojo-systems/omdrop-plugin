@@ -211,7 +211,10 @@ Panel {
       }
     }
     targets.push("settings")
-    if (settingsOpen) targets.push("name", "folder")
+    if (settingsOpen) {
+      targets.push("name", "folder")
+      if (receiveMode !== "") targets.push("askFirst")
+    }
     return targets
   }
 
@@ -219,7 +222,7 @@ Panel {
     if (key.indexOf("peer:") === 0) return "send"
     if (key === "slider") return "window"
     if (key.indexOf("sender:") === 0 || key === "senderField" || key === "everyone" || key === "contacts") return "audience"
-    if (key === "name" || key === "folder") return "settings"
+    if (key === "name" || key === "folder" || key === "askFirst") return "settings"
     if (key.indexOf("received:") === 0) return "received"
     if (key === "received") return "window"
     return ""
@@ -267,6 +270,7 @@ Panel {
     else if (target === "name") nameField.forceActiveFocus()
     else if (target === "senderField") senderField.forceActiveFocus()
     else if (target === "folder") pickDownloadDir()
+    else if (target === "askFirst") setReceiveMode(receiveMode === "ask" ? "auto" : "ask")
     else if (target.indexOf("peer:") === 0) sendTo(target.substring(5))
   }
 
@@ -438,6 +442,8 @@ Panel {
   property string deviceName: ""
   property string downloadDir: ""
   property string blockedReason: ""
+  property string receiveMode: ""
+
   // Who may send: "everyone" or "contacts" (the saved `omdrop visibility`),
   // and how many people the Contacts Only allow-list holds.
   property string audience: "everyone"
@@ -1343,9 +1349,26 @@ Panel {
     }
   }
 
+  Process {
+    id: receiveModeProc
+    stderr: StdioCollector { id: receiveModeError }
+    onExited: function(code) {
+      if (code !== 0) root.lastError = receiveModeError.text.trim() || "Could not save receive mode"
+      root.refreshStatus()
+    }
+  }
+  // Flips at once, like the audience; the poll after the CLI exits confirms it.
+  function setReceiveMode(mode) {
+    if (mode === receiveMode || receiveModeProc.running) return
+    receiveMode = mode
+    receiveModeProc.command = [root.cli, "receive-mode", mode]
+    receiveModeProc.running = true
+  }
+
   function applyStatus(text) {
     try {
       var s = JSON.parse(text)
+      if (!receiveModeProc.running) receiveMode = s.receive_mode || ""
       installed = true
       var wasReceiving = receiving
       receiving = !!s.receiving
@@ -2060,6 +2083,40 @@ Panel {
                 text: root.pickingDir ? "Choosing in Files…" : root.tildify(root.downloadDir)
                 tooltipText: "Choose another folder"
                 onClicked: root.pickDownloadDir()
+              }
+            }
+
+            Item {
+              visible: root.receiveMode !== ""
+              width: parent.width
+              implicitHeight: Math.max(folderButton.implicitHeight, askSwitch.implicitHeight)
+
+              Text {
+                x: root.textColumn
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Ask to receive"
+                color: root.note
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              ToggleSwitch {
+                id: askSwitch
+                anchors.right: parent.right
+                anchors.rightMargin: root.rowInset
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.receiveMode === "ask"
+                busy: receiveModeProc.running
+                hasCursor: root.cursorTarget === "askFirst"
+                foreground: root.foreground
+                onToggled: root.setReceiveMode(checked ? "auto" : "ask")
+                onHovered: function(isHovered) { root.hoverCursor("askFirst", isHovered) }
+
+                PanelToolTip {
+                  visible: askSwitch.containsMouse
+                  text: "Show Accept and Decline before anything is saved"
+                  fontFamily: root.fontFamily
+                }
               }
             }
           }

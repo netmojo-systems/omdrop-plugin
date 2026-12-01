@@ -82,7 +82,7 @@ Click the icon to open the panel. The header shows the name Apple devices see, w
 - **The switch** turns receiving on and off. Right-clicking the icon does the same.
 - **Received** lists the five newest files received since you logged in. Each shows when its transfer started: the time if it was today, otherwise `yesterday` or `N days ago`. Hover over that to see the full date and time.
 - **Visible for** shows the time left. Open it to set how long you stay visible: one file, a set time, or until you turn it off.
-- **Settings** holds **Name**, the name Apple devices show, and **Save to**, which opens a folder chooser. They default to the hostname and `~/Downloads`.
+- **Settings** holds **Name**, the name Apple devices show, **Save to**, which opens a folder chooser, and **Ask to receive**. They default to the hostname, `~/Downloads`, and off.
 
 The panel works from the keyboard too. `j` and `k`, or the arrow keys, move a highlight through the switch, the rows, and what an open row shows; Enter or Space acts on the highlighted item, and `h` and `l` move the **Visible for** slider. On a highlighted received file, `l` shows its full date and time and `h` hides it. With nothing highlighted, Enter turns Omdrop on or off, as `d` does. Escape closes the panel.
 
@@ -93,6 +93,20 @@ If the computer sleeps while Omdrop is on, omdrop-core brings the window back wh
 Received files are saved, copied to the clipboard, and announced in a notification. Clicking the notification opens the file.
 
 A shared link arrives as a `.url` or `.webloc` file. Clicking its notification, or double-clicking it in Files, opens it in your browser. Only `http` and `https` links open; a link to anything else, such as `file://` or `smb://`, is refused with a notification, because it was chosen by whoever sent it.
+
+### Ask before receiving (omdrop-core)
+
+Turn on **Ask to receive** in **Settings**, or run `omdrop receive-mode ask`. Each transfer then plays a chime and shows a notification with **Accept** and **Decline**, and nothing is saved until you accept. `omdrop receive-mode auto` turns it off again, and `omdrop receive-mode` shows which is in use. Off is the default: transfers are accepted without asking, and the same chime plays once a transfer's files are saved.
+
+- **Only the Accept button accepts.** Decline, closing the notification with ×, not answering within 45 seconds, and a notification that can't be shown all refuse the transfer. Clicking the notification's body does nothing: on Omarchy the card comes straight back. The receiver's log says how each request ended: `journalctl --user -u airdrop-receiver`.
+- **An unanswered notification stays, marked as ended.** On Omarchy, a request that timed out or that the sender cancelled stays on screen with its buttons removed, so you can see what you missed.
+- **The notification shows what the sender claims, and the upload must match it.** The device name comes from the sending device and isn't verified. After you accept, only the files the notification named are stored, each no larger than its reported size; a transfer with any other file is refused and nothing is kept. A link transfer shows the links' hosts.
+- **One question at a time.** While a notification is waiting, other senders are refused.
+- **Contacts Only still applies first.** A sender it refuses is never asked about.
+- **The change applies at once,** including to a transfer accepted automatically just before you turned it on.
+- Transfers that mix files and links are refused while it's on.
+
+On Omarchy the notification shows under Do Not Disturb. Other desktops need `notify-send` from `libnotify` and a notification daemon with action buttons. The Python version doesn't support this setting, and the panel doesn't show it there.
 
 ## Send files
 
