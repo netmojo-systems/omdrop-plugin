@@ -19,16 +19,67 @@ pub fn required(path: &Path) -> bool {
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     }
 }
-fn text(value: Option<&str>) -> String {
-    let text: String = value
-        .unwrap_or("Unknown device")
+/// Sender text without the characters that could reorder or hide what is shown.
+fn clean(value: &str) -> String {
+    value
         .chars()
         .take(160)
         .filter(|&c| !is_unsafe_char(c) || c == '/' || c == '\\')
-        .collect();
+        .collect()
+}
+fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+/// `text` cut to `max` characters, ending in an ellipsis when cut.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+fn plural(n: usize, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
+}
+/// Characters a body line may hold: the shell shows two body lines and opens the
+/// rest on hover, which would push the buttons down under the pointer.
+const LINE_CHARS: usize = 36;
+const SENDER_CHARS: usize = 32;
+/// As many names as fit one body line, then how many more there are.
+fn names_line(names: &[String]) -> String {
+    let more = |rest: usize| {
+        if rest > 0 {
+            format!(" (+{rest} more)")
+        } else {
+            String::new()
+        }
+    };
+    let mut shown = String::new();
+    let mut count = 0;
+    for (i, name) in names.iter().enumerate() {
+        let sep = if count == 0 { "" } else { ", " };
+        let len = shown.chars().count() + sep.len() + name.chars().count();
+        if len + more(names.len() - i - 1).chars().count() > LINE_CHARS {
+            break;
+        }
+        shown.push_str(sep);
+        shown.push_str(name);
+        count += 1;
+    }
+    match names.first() {
+        Some(first) if count == 0 => {
+            let suffix = more(names.len() - 1);
+            clip(first, LINE_CHARS - suffix.chars().count()) + &suffix
+        }
+        _ => shown + &more(names.len() - count),
+    }
 }
 fn links(ask: &Dictionary) -> bool {
     match ask.get("TransferType") {
@@ -37,10 +88,17 @@ fn links(ask: &Dictionary) -> bool {
         _ => false,
     }
 }
-fn description(ask: &Dictionary) -> String {
-    let sender = text(ask.get("SenderComputerName").and_then(Value::as_string));
+/// The card's headline, naming the sender, and its two-line body: what is
+/// offered, and the names, both short enough never to wrap.
+fn description(ask: &Dictionary) -> (String, String) {
+    let sender = clean(
+        ask.get("SenderComputerName")
+            .and_then(Value::as_string)
+            .unwrap_or("Unknown device"),
+    );
+    let headline = format!("AirDrop from {}", clip(&sender, SENDER_CHARS));
     let empty = Vec::new();
-    let (count, summary, names) = if links(ask) {
+    let (summary, names) = if links(ask) {
         let urls: Vec<&str> = ask
             .get("Items")
             .and_then(Value::as_array)
@@ -57,7 +115,6 @@ fn description(ask: &Dictionary) -> String {
             .collect();
         let names: Vec<String> = urls
             .iter()
-            .take(3)
             .map(|url| {
                 // Show the actual destinations, never unrelated Files metadata.
                 let authority = url
@@ -67,49 +124,36 @@ fn description(ask: &Dictionary) -> String {
                     .split(['/', '?', '#'])
                     .next()
                     .unwrap_or("");
-                text(Some(authority.rsplit('@').next().unwrap_or("")))
+                clean(authority.rsplit('@').next().unwrap_or(""))
             })
             .collect();
-        (urls.len(), format!("{} link(s)", urls.len()), names)
+        (plural(urls.len(), "link"), names)
     } else {
         let files = ask.get("Files").and_then(Value::as_array).unwrap_or(&empty);
         let size = files.iter().try_fold(0u64, |sum, f| {
             sum.checked_add(f.as_dictionary()?.get("FileSize")?.as_unsigned_integer()?)
         });
-        let summary = match size {
-            Some(n) if n >= 1_048_576 => format!(
-                "{} file(s), {:.1} MiB reported",
-                files.len(),
-                n as f64 / 1_048_576.0
-            ),
-            Some(n) if n >= 1024 => format!(
-                "{} file(s), {:.1} KiB reported",
-                files.len(),
-                n as f64 / 1024.0
-            ),
-            Some(n) => format!("{} file(s), {n} bytes reported", files.len()),
-            None => format!("{} file(s), size unknown", files.len()),
+        let size = match size {
+            Some(n) if n >= 1_048_576 => format!(", {:.1} MiB", n as f64 / 1_048_576.0),
+            Some(n) if n >= 1024 => format!(", {:.1} KiB", n as f64 / 1024.0),
+            Some(n) => format!(", {n} bytes"),
+            None => ", size unknown".to_string(),
         };
         let names = files
             .iter()
-            .take(3)
             .map(|f| {
-                text(
+                clean(
                     f.as_dictionary()
                         .and_then(|d| d.get("FileName"))
-                        .and_then(Value::as_string),
+                        .and_then(Value::as_string)
+                        .unwrap_or(""),
                 )
             })
-            .collect();
-        (files.len(), summary, names)
+            .collect::<Vec<_>>();
+        (plural(files.len(), "file") + &size, names)
     };
-    let more = count.saturating_sub(names.len());
-    let suffix = if more > 0 {
-        format!(" (+{more} more)")
-    } else {
-        String::new()
-    };
-    format!("From {sender}\n{summary}\n{}{suffix}", names.join(", "))
+    let body = format!("{}\n{}", escape(&summary), escape(&names_line(&names)));
+    (headline, body)
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -233,9 +277,11 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
             Err(e) => return Outcome::Failed(format!("D-Bus session: {e}")),
         };
         chime();
+        let (headline, body) = description(ask);
         prompt_watching(
             &backend,
-            &description(ask),
+            &headline,
+            &body,
             PROMPT_TIMEOUT,
             cancelled,
             &receive_answer::directory(),
@@ -243,9 +289,11 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
         )
     } else {
         chime();
+        let (headline, body) = description(ask);
         prompt(
             &backend,
-            &description(ask),
+            &headline,
+            &body,
             PROMPT_TIMEOUT,
             cancelled,
             &receive_answer::directory(),
@@ -365,6 +413,7 @@ fn drain(child: &mut Child, output: &mut Vec<u8>) -> io::Result<()> {
 }
 fn prompt(
     backend: &Backend,
+    headline: &str,
     description: &str,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
@@ -372,6 +421,7 @@ fn prompt(
 ) -> Outcome {
     prompt_watching(
         backend,
+        headline,
         description,
         timeout,
         cancelled,
@@ -382,6 +432,7 @@ fn prompt(
 
 fn prompt_watching(
     backend: &Backend,
+    headline: &str,
     description: &str,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
@@ -422,13 +473,9 @@ fn prompt_watching(
         _ => None,
     };
     let mut command = match backend {
-        Backend::Omarchy { program, .. } => omarchy_notify(
-            program,
-            0,
-            "AirDrop request",
-            description,
-            native_card.as_ref(),
-        ),
+        Backend::Omarchy { program, .. } => {
+            omarchy_notify(program, 0, headline, description, native_card.as_ref())
+        }
         Backend::Standard { program } => {
             let mut command = Command::new(program);
             command.args([
@@ -440,7 +487,7 @@ fn prompt_watching(
                 "--action=reject=Decline",
                 "--action=accept=Accept",
                 "--",
-                "AirDrop request",
+                headline,
                 description,
             ]);
             command
@@ -504,7 +551,7 @@ fn prompt_watching(
             && clicked_at.is_some_and(|at| at.elapsed() < 4 * ACTION_REPLY_GRACE)
             && let (Backend::Omarchy { program, .. }, Some(card)) = (backend, &native_card)
         {
-            let mut again = omarchy_notify(program, 0, "AirDrop request", description, Some(card));
+            let mut again = omarchy_notify(program, 0, headline, description, Some(card));
             match again.stderr(Stdio::null()).output() {
                 Ok(out) if out.status.success() && notification_id(&out.stdout).is_some() => {
                     current_id = notification_id(&out.stdout);
@@ -556,13 +603,14 @@ fn prompt_watching(
             // rewritten in place without its buttons.
             Backend::Omarchy { program, .. } => {
                 let ended = match outcome {
-                    Outcome::TimedOut => Some("AirDrop request timed out"),
-                    Outcome::SenderGone => Some("AirDrop request cancelled by the sender"),
-                    Outcome::Failed(_) => Some("AirDrop request failed"),
+                    Outcome::TimedOut => Some("timed out"),
+                    Outcome::SenderGone => Some("cancelled by the sender"),
+                    Outcome::Failed(_) => Some("failed"),
                     _ => None,
                 };
-                if let Some(summary) = ended {
-                    quietly(omarchy_notify(program, id, summary, description, None));
+                if let Some(ended) = ended {
+                    let summary = format!("{headline} {ended}");
+                    quietly(omarchy_notify(program, id, &summary, description, None));
                 }
             }
             Backend::Standard { .. } => {
@@ -664,7 +712,7 @@ mod tests {
     }
     #[test]
     fn markup_and_control_characters_are_neutralised() {
-        let shown = text(Some("<img src='x'>\u{202e}\n"));
+        let shown = escape(&clean("<img src='x'>\u{202e}\n"));
         assert!(!shown.contains("<img"));
         assert!(shown.contains("&lt;img"));
         assert!(!shown.contains('\u{202e}'));
@@ -685,9 +733,12 @@ mod tests {
                     .collect(),
             ),
         );
-        let shown = description(&ask);
-        assert!(shown.contains("12 file(s), 48.0 MiB reported"));
-        assert!(shown.contains("+9 more"));
+        let (headline, body) = description(&ask);
+        assert_eq!(headline, "AirDrop from Unknown device");
+        assert_eq!(
+            body,
+            "12 files, 48.0 MiB\nholiday.jpg, holiday.jpg (+10 more)"
+        );
         ask.insert(
             "TransferType".into(),
             Value::Dictionary(Dictionary::from_iter([(
@@ -699,9 +750,44 @@ mod tests {
             "Items".into(),
             Value::Array(vec![Value::String("https://unseen.example/x".into())]),
         );
-        let shown = description(&ask);
-        assert!(shown.contains("unseen.example"));
-        assert!(!shown.contains("holiday.jpg"));
+        let (_, body) = description(&ask);
+        assert_eq!(body, "1 link\nunseen.example");
+    }
+    #[test]
+    fn the_card_body_is_two_lines_that_never_wrap() {
+        let long = "B8E69BEA-0E54-4B5A-A2D8-D45970C25F15.JPG";
+        let ask = Dictionary::from_iter([
+            (
+                "SenderComputerName".to_string(),
+                Value::String("A very long device name & more, longer still".into()),
+            ),
+            (
+                "Files".to_string(),
+                Value::Array(
+                    [long, "b.jpg"]
+                        .iter()
+                        .map(|n| {
+                            Value::Dictionary(Dictionary::from_iter([
+                                ("FileName".to_string(), Value::String((*n).into())),
+                                ("FileSize".to_string(), Value::Integer(1.into())),
+                            ]))
+                        })
+                        .collect(),
+                ),
+            ),
+        ]);
+        let (headline, body) = description(&ask);
+        assert_eq!(headline, "AirDrop from A very long device name & more,…");
+        assert_eq!(
+            body,
+            "2 files, 2 bytes\nB8E69BEA-0E54-4B5A-A2D8-D… (+1 more)"
+        );
+        assert!(body.lines().all(|l| l.chars().count() <= LINE_CHARS));
+        assert_eq!(
+            names_line(&["a.jpg".into(), "b.jpg".into()]),
+            "a.jpg, b.jpg"
+        );
+        assert_eq!(names_line(&["a & b.jpg".into()]), "a & b.jpg");
     }
     #[test]
     fn standard_backend_only_accepts_explicit_accept() {
@@ -721,6 +807,7 @@ mod tests {
             assert_eq!(
                 prompt(
                     &backend,
+                    "AirDrop request",
                     "test",
                     Duration::from_secs(1),
                     &|| false,
@@ -733,6 +820,7 @@ mod tests {
         assert!(matches!(
             prompt(
                 &backend,
+                "AirDrop request",
                 "test",
                 Duration::from_secs(1),
                 &|| false,
@@ -743,6 +831,7 @@ mod tests {
         helper(&path, "true");
         let outcome = prompt(
             &backend,
+            "AirDrop request",
             "test",
             Duration::from_secs(1),
             &|| false,
@@ -759,6 +848,7 @@ mod tests {
         };
         let outcome = prompt(
             &backend,
+            "AirDrop request",
             "test",
             Duration::from_secs(1),
             &|| false,
@@ -780,6 +870,7 @@ mod tests {
             assert_eq!(
                 prompt(
                     &backend,
+                    "AirDrop request",
                     "test",
                     Duration::from_millis(50),
                     &|| cancelled,
@@ -804,6 +895,7 @@ mod tests {
         assert_eq!(
             prompt_watching(
                 &backend,
+                "AirDrop request",
                 "test",
                 Duration::from_secs(30),
                 &|| false,
@@ -828,6 +920,7 @@ mod tests {
         let requests = dir.path().join("requests");
         let outcome = prompt_watching(
             &backend,
+            "AirDrop request",
             "test",
             Duration::from_secs(30),
             &|| false,
@@ -852,6 +945,7 @@ mod tests {
             let request = scope.spawn(|| {
                 prompt(
                     &backend,
+                    "AirDrop request",
                     "test",
                     Duration::from_secs(5),
                     &|| false,
@@ -891,6 +985,7 @@ mod tests {
             let request = scope.spawn(|| {
                 prompt_watching(
                     &backend,
+                    "AirDrop request",
                     "test",
                     Duration::from_secs(30),
                     &|| false,
@@ -1008,7 +1103,14 @@ mod tests {
             ("exit 1", Duration::from_secs(5)),
         ] {
             helper(&path, body);
-            let outcome = prompt(&backend, "test", timeout, &|| false, &requests);
+            let outcome = prompt(
+                &backend,
+                "AirDrop request",
+                "test",
+                timeout,
+                &|| false,
+                &requests,
+            );
             match body {
                 "exit 1" => assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}"),
                 _ => assert_eq!(outcome, Outcome::TimedOut),
@@ -1042,6 +1144,7 @@ mod tests {
                 let request = scope.spawn(|| {
                     prompt(
                         &backend,
+                        "AirDrop request",
                         "test",
                         Duration::from_secs(2),
                         &|| false,
@@ -1126,6 +1229,7 @@ mod tests {
                 scope.spawn(|| {
                     prompt_watching(
                         &backend,
+                        "AirDrop request",
                         "test",
                         Duration::from_secs(5),
                         &|| false,
@@ -1209,6 +1313,7 @@ mod tests {
             assert_eq!(
                 prompt(
                     &backend,
+                    "AirDrop request",
                     "From test",
                     Duration::from_millis(300),
                     &watched,
