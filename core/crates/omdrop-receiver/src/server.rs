@@ -418,6 +418,14 @@ pub fn open_links_setting(path: &Path) -> OpenLinks {
     }
 }
 
+/// Whether the handshake asks for the sender's certificate: Contacts Only and
+/// Open links → Contacts both bind the sender's record to it. Read at start,
+/// so changing either restarts a running receiver.
+pub fn wants_sender_certificate(visibility_path: &Path) -> bool {
+    contacts::visibility(visibility_path) == Visibility::Contacts
+        || open_links_setting(&visibility_path.with_file_name("open-links")) == OpenLinks::Contacts
+}
+
 /// The URL a `links` Ask carries, stored in `dest` as an inert `.url`
 /// shortcut; returns the stored name. INI form (`[InternetShortcut]`) because
 /// it is plain text, needs no execute bit, and is what browsers and file

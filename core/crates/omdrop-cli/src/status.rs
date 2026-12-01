@@ -736,7 +736,12 @@ pub fn cmd_open_links(args: &[String]) -> i32 {
     if ctx().receiver.is_none() {
         die("opening received links requires omdrop-core's Rust receiver");
     }
+    let was = open_links();
     save_receiver_setting("open-links", &args[0], "the open-links setting");
+    // The receiver decides at start whether to ask for the sender's certificate, which Contacts needs.
+    if (was == "contacts") != (args[0] == "contacts") && receiving() {
+        run_quiet("systemctl", &["--user", "restart", UNIT]);
+    }
     0
 }
 

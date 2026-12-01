@@ -33,6 +33,27 @@ fn received_links_open_only_when_the_setting_says_so() {
     }
 }
 
+#[test]
+fn contacts_links_ask_for_the_senders_certificate_even_for_everyone() {
+    let dir = tempfile::tempdir().unwrap();
+    let visibility = dir.path().join("visibility");
+    let open_links = dir.path().join("open-links");
+    for (shown_to, opens, wanted) in [
+        ("everyone\n", "never\n", false),
+        ("everyone\n", "always\n", false),
+        ("everyone\n", "contacts\n", true),
+        ("contacts\n", "never\n", true),
+    ] {
+        std::fs::write(&visibility, shown_to).unwrap();
+        std::fs::write(&open_links, opens).unwrap();
+        assert_eq!(
+            wants_sender_certificate(&visibility),
+            wanted,
+            "{shown_to:?} {opens:?}"
+        );
+    }
+}
+
 fn self_signed(cn: &str) -> Identity {
     let dir = tempfile::tempdir().unwrap();
     let ok = std::process::Command::new("openssl")
@@ -157,7 +178,7 @@ fn start_with_approver(
     tweak(&mut settings);
     let receiver = self_signed("receiver");
     let sender = self_signed("sender");
-    let auth = if contacts_only {
+    let auth = if wants_sender_certificate(&settings.visibility_path) {
         tls::ClientAuth::Request {
             hint_subjects: vec![],
         }
