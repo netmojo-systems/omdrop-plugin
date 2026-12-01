@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use omdrop_proto::archive::{
     self, ArchiveError, ExtractLimits, ExtractProgress, IO_CHUNK_BYTES, MAX_ARCHIVE_MEMBERS,
-    Partials, open_new, py_bytes_repr, py_repr, safe_name,
+    Manifest, Partials, open_new, py_bytes_repr, py_repr, safe_name,
 };
 use omdrop_proto::contacts::{self, Apple, AppleChecks, Detail, Outcome, Visibility};
 use omdrop_proto::http::{
@@ -509,6 +509,24 @@ fn py_value_repr(value: &Value) -> String {
     }
 }
 
+/// The files an Ask named, as the Upload it led to must match them.
+fn accepted_files(files: &[Value]) -> Manifest {
+    Manifest::new(files.iter().filter_map(Value::as_dictionary).map(|f| {
+        (
+            f.get("FileName")
+                .and_then(Value::as_string)
+                .unwrap_or_default()
+                .to_string(),
+            f.get("FileSize")
+                .and_then(Value::as_unsigned_integer)
+                .unwrap_or(0),
+            f.get("FileIsDirectory")
+                .and_then(Value::as_boolean)
+                .unwrap_or(false),
+        )
+    }))
+}
+
 /// The names in a `TransferType` (a dictionary's keys, or an array's strings).
 fn transfer_types(ask: &Dictionary) -> Vec<String> {
     match ask.get("TransferType") {
@@ -642,7 +660,8 @@ struct Conn<'a> {
     /// Ask and Upload share one TLS session, so an Upload that never passed
     /// an accepted Ask has nothing vouching for it.
     contacts_ok: bool,
-    user_approved: bool,
+    /// The files the user accepted, which the Upload on this connection must stay within.
+    approved: Option<Manifest>,
     /// Set when an accepted Ask expects an Upload on this connection, and
     /// cleared when the next request's first byte arrives.
     awaiting_upload: bool,
@@ -877,7 +896,7 @@ impl Server {
             id,
             host: host.to_string(),
             contacts_ok: false,
-            user_approved: false,
+            approved: None,
             awaiting_upload: false,
         };
         loop {
@@ -1190,7 +1209,7 @@ impl Conn<'_> {
     /// same three keys, and what was asked for is logged: that line separates
     /// "the sender never uploaded" from "the upload failed on our side".
     fn ask(&mut self, io: &mut Io, req: &Request, body: &[u8]) -> io::Result<Flow> {
-        self.user_approved = false;
+        self.approved = None;
         write_debug(body, "receive_ask_request.plist");
         let ask = match safeplist::parse(body) {
             Ok(Value::Dictionary(d)) => d,
@@ -1401,20 +1420,20 @@ impl Conn<'_> {
         // A links Ask is the whole transfer; every other kind is followed by
         // an Upload on this connection.
         if !types.iter().any(|t| t == "links") {
-            self.user_approved = needs_approval;
+            self.approved = needs_approval.then(|| accepted_files(files));
             self.awaiting_upload = true;
         }
         Ok(flow)
     }
 
     fn upload(&mut self, io: &mut Io, req: &Request) -> io::Result<Flow> {
-        let approved = std::mem::take(&mut self.user_approved);
+        let approved = self.approved.take();
         if crate::approval::required(
             &self
                 .settings()
                 .visibility_path
                 .with_file_name("receive-mode"),
-        ) && !approved
+        ) && approved.is_none()
         {
             return self.reject(io, req, 403, "upload requires an accepted receive request");
         }
@@ -1484,14 +1503,21 @@ impl Conn<'_> {
                 is_complete: &archive_whole,
             })
             .with_deadline_hook(&publish);
-        let result = archive::extract(&mut body, &s.dest, &limits, &PARTIALS, &progress);
+        let result = archive::extract(
+            &mut body,
+            &s.dest,
+            &limits,
+            approved.as_ref(),
+            &PARTIALS,
+            &progress,
+        );
         // The Python receiver read the whole body before decoding it, so the
         // sender always got to read its answer. A stream decoded as it arrives
         // fails early; read the rest (still bounded) so the answer is not lost
         // to a reset.
         if matches!(
             result,
-            Err(ArchiveError::Limit(_) | ArchiveError::Invalid(_))
+            Err(ArchiveError::Limit(_) | ArchiveError::Invalid(_) | ArchiveError::Unaccepted(_))
         ) {
             let _ = io::copy(&mut body, &mut io::sink());
         }
@@ -1518,7 +1544,7 @@ impl Conn<'_> {
                 for record in stored_records(&tid, &done.names) {
                     info!("{record}");
                 }
-                if !approved && !done.names.is_empty() {
+                if approved.is_none() && !done.names.is_empty() {
                     crate::approval::chime();
                 }
                 // A finished transfer ends its connection (plugin #69): an
@@ -1548,6 +1574,12 @@ impl Conn<'_> {
                 req,
                 422,
                 &format!("upload is not a valid bounded DVZip archive: {m}"),
+            ),
+            ArchiveError::Unaccepted(m) => self.reject(
+                io,
+                req,
+                403,
+                &format!("upload does not match the accepted receive request: {m}"),
             ),
             ArchiveError::Io(e) => match BodyError::classify(e) {
                 Ok(BodyError::Timeout(stall)) => {

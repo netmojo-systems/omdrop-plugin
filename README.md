@@ -100,7 +100,7 @@ Turn on **Ask to receive** in **Settings**, or run `omdrop receive-mode ask`. Ea
 
 - **Only the Accept button accepts.** Decline, closing the notification with ×, not answering within 45 seconds, and a notification that can't be shown all refuse the transfer. Clicking the notification's body does nothing: on Omarchy the card comes straight back. The receiver's log says how each request ended: `journalctl --user -u airdrop-receiver`.
 - **An unanswered notification stays, marked as ended.** On Omarchy, a request that timed out or that the sender cancelled stays on screen with its buttons removed, so you can see what you missed.
-- **The notification shows what the sender claims.** The device name, file names, count, and size come from the sending device and aren't checked against what it uploads. A link transfer shows the links' hosts.
+- **The notification shows what the sender claims, and the upload must match it.** The device name comes from the sending device and isn't verified. After you accept, only the files the notification named are stored, each no larger than its reported size; a transfer with any other file is refused and nothing is kept. A link transfer shows the links' hosts.
 - **One question at a time.** While a notification is waiting, other senders are refused.
 - **Contacts Only still applies first.** A sender it refuses is never asked about.
 - **The change applies at once,** including to a transfer accepted automatically just before you turned it on.

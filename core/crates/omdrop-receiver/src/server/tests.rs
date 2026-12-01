@@ -319,6 +319,21 @@ fn ask_body(record: Option<&[u8]>) -> Vec<u8> {
     plist_bytes(d)
 }
 
+/// A files Ask naming `files` as (FileName, FileSize).
+fn files_ask(files: &[(&str, u64)]) -> Vec<u8> {
+    let Value::Dictionary(mut d) = safeplist::parse(&ask_body(None)).unwrap() else {
+        unreachable!()
+    };
+    let files = files.iter().map(|&(name, size)| {
+        Value::Dictionary(Dictionary::from_iter([
+            ("FileName".to_string(), Value::String(name.into())),
+            ("FileSize".to_string(), Value::Integer(size.into())),
+        ]))
+    });
+    d.insert("Files".into(), Value::Array(files.collect()));
+    plist_bytes(d)
+}
+
 fn dvzip(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut w = CpioWriter::new(Vec::new());
     for (name, data) in files {
@@ -1485,7 +1500,10 @@ fn approval_fixture(allow: bool) -> Fixture {
 fn receive_approval_accepts_one_transfer_on_its_tls_connection() {
     let fx = approval_fixture(true);
     let mut accepted = connect(&fx, false);
-    assert_eq!(post(&mut accepted, "/Ask", &ask_body(None)).0, 200);
+    assert_eq!(
+        post(&mut accepted, "/Ask", &files_ask(&[("accepted.txt", 3)])).0,
+        200
+    );
     let mut stranger = connect(&fx, false);
     assert_eq!(upload(&mut stranger, &dvzip(&[("bypass.txt", b"no")])), 403);
     assert!(fx.files().is_empty());
@@ -1497,6 +1515,24 @@ fn receive_approval_accepts_one_transfer_on_its_tls_connection() {
         std::fs::read(fx.dest().join("accepted.txt")).unwrap(),
         b"yes"
     );
+}
+
+#[test]
+fn an_accepted_ask_admits_only_the_files_it_named() {
+    let fx = approval_fixture(true);
+    for files in [
+        &[("swapped.txt", &b"yes"[..])][..],
+        &[("accepted.txt", b"yes"), ("extra.txt", b"no")],
+        &[("accepted.txt", b"longer")],
+    ] {
+        let mut c = connect(&fx, false);
+        assert_eq!(
+            post(&mut c, "/Ask", &files_ask(&[("accepted.txt", 3)])).0,
+            200
+        );
+        assert_eq!(upload(&mut c, &dvzip(files)), 403, "{files:?}");
+        assert!(fx.files().is_empty(), "{files:?}");
+    }
 }
 
 #[test]
@@ -1646,7 +1682,10 @@ fn a_prompting_connection_survives_two_silent_dials_at_the_connection_cap() {
     std::thread::scope(|scope| {
         let prompting = scope.spawn(|| {
             let mut c = connect(&fx, false);
-            assert_eq!(post(&mut c, "/Ask", &ask_body(None)).0, 200);
+            assert_eq!(
+                post(&mut c, "/Ask", &files_ask(&[("accepted.txt", 3)])).0,
+                200
+            );
             assert_eq!(upload(&mut c, &dvzip(&[("accepted.txt", b"yes")])), 200);
         });
         let deadline = Instant::now() + Duration::from_secs(3);

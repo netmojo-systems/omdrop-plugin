@@ -64,6 +64,8 @@ pub enum ArchiveError {
     Limit(String),
     /// Not a valid DVZip/gzip body or CPIO archive.
     Invalid(String),
+    /// A member the accepted request did not name ([`Manifest`]).
+    Unaccepted(String),
     /// Reading the body or writing a file failed. Errors raised by the body
     /// reader (timeouts, framing) arrive here unchanged, for the caller to
     /// classify.
@@ -73,7 +75,9 @@ pub enum ArchiveError {
 impl fmt::Display for ArchiveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ArchiveError::Limit(m) | ArchiveError::Invalid(m) => f.write_str(m),
+            ArchiveError::Limit(m) | ArchiveError::Invalid(m) | ArchiveError::Unaccepted(m) => {
+                f.write_str(m)
+            }
             ArchiveError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -970,6 +974,71 @@ pub struct ExtractLimits {
     pub min_free_bytes: u64,
 }
 
+/// The files an accepted request named: each archive member must fall under
+/// one, so Accept covers what is stored and not only what the card showed.
+#[derive(Clone, Debug, Default)]
+pub struct Manifest {
+    claims: Vec<Claim>,
+}
+
+#[derive(Clone, Debug)]
+struct Claim {
+    name: String,
+    size: u64,
+    directory: bool,
+}
+
+impl Manifest {
+    /// `(FileName, FileSize, FileIsDirectory)` for each file the request named.
+    pub fn new(claims: impl IntoIterator<Item = (String, u64, bool)>) -> Self {
+        Self {
+            claims: claims
+                .into_iter()
+                .map(|(name, size, directory)| Claim {
+                    name: name.nfc().collect(),
+                    size,
+                    directory,
+                })
+                .collect(),
+        }
+    }
+
+    /// Admit one regular-file member, or say why it was not in the request.
+    /// `used` marks the file claims already taken: each names one member.
+    fn admit(&self, path: &str, size: u64, used: &mut [bool]) -> Result<(), String> {
+        let mut rel = path;
+        while let Some(rest) = rel.strip_prefix("./").or_else(|| rel.strip_prefix('/')) {
+            rel = rest;
+        }
+        let (top, inner) = match rel.split_once('/') {
+            Some((top, inner)) => (top, Some(inner)),
+            None => (rel, None),
+        };
+        let top: String = top.nfc().collect();
+        let refused = |why: &str| Err(format!("{} {why}", py_repr(path)));
+        let mut named = false;
+        for (claim, taken) in self.claims.iter().zip(used.iter_mut()) {
+            if claim.name != top {
+                continue;
+            }
+            named = true;
+            if claim.directory {
+                if inner.is_some_and(|i| !i.is_empty()) {
+                    return Ok(());
+                }
+            } else if inner.is_none() && !*taken && size <= claim.size {
+                *taken = true;
+                return Ok(());
+            }
+        }
+        if named {
+            refused("does not match the file the accepted request named")
+        } else {
+            refused("was not in the accepted request")
+        }
+    }
+}
+
 /// What an upload became.
 #[derive(Debug)]
 pub struct Extracted {
@@ -1112,11 +1181,13 @@ fn write_member<R: Read>(
 /// file. Skips everything else, and AppleDouble `._*` files. All or nothing:
 /// on any error no file is left behind. The body is read to its end, so
 /// truncation anywhere in it is an error even after the CPIO trailer.
-/// `progress` records how far it got, for diagnosing a failure.
+/// `progress` records how far it got, for diagnosing a failure. With a
+/// `manifest`, a member outside it fails the whole upload before it is written.
 pub fn extract<R: Read>(
     body: R,
     dest: &Path,
     limits: &ExtractLimits,
+    manifest: Option<&Manifest>,
     partials: &Partials,
     progress: &ExtractProgress,
 ) -> Result<Extracted, ArchiveError> {
@@ -1128,6 +1199,7 @@ pub fn extract<R: Read>(
         progress,
     });
     let mut pending: Vec<(String, Partial)> = Vec::new();
+    let mut used = vec![false; manifest.map_or(0, |m| m.claims.len())];
     let mut members = 0usize;
     let mut output_bytes = 0u64;
     while let Some(entry) = cpio.next_entry()? {
@@ -1164,6 +1236,11 @@ pub fn extract<R: Read>(
             )));
         }
         output_bytes += entry.size;
+        if let Some(manifest) = manifest {
+            manifest
+                .admit(&entry.path, entry.size, &mut used)
+                .map_err(ArchiveError::Unaccepted)?;
+        }
         let name = safe_name(&entry.path, "file");
         let mut file = tempfile::Builder::new()
             .prefix(PARTIAL_PREFIX)
@@ -1283,7 +1360,55 @@ mod tests {
     }
 
     fn store(body: &[u8], dest: &Path, l: ExtractLimits) -> Result<Vec<String>, ArchiveError> {
-        extract(body, dest, &l, &Partials::new(), &ExtractProgress::new()).map(|e| e.names)
+        extract(
+            body,
+            dest,
+            &l,
+            None,
+            &Partials::new(),
+            &ExtractProgress::new(),
+        )
+        .map(|e| e.names)
+    }
+
+    fn store_accepted(body: &[u8], dest: &Path, m: &Manifest) -> Result<Vec<String>, ArchiveError> {
+        let (p, l) = (ExtractProgress::new(), limits(1 << 20));
+        extract(body, dest, &l, Some(m), &Partials::new(), &p).map(|e| e.names)
+    }
+
+    #[test]
+    fn an_accepted_upload_stores_only_what_the_request_named() {
+        let m = Manifest::new([
+            ("a.txt".to_string(), 1, false),
+            ("Folder".to_string(), 0, true),
+            ("cafe\u{301}.txt".to_string(), 1, false),
+        ]);
+        let dest = tempfile::tempdir().unwrap();
+        let ok = dvzip(&cpio(&[
+            ("./Folder/b.txt", b"B"),
+            ("./a.txt", b"A"),
+            ("./._a.txt", b"appledouble"),
+            ("caf\u{e9}.txt", b"C"),
+        ]));
+        let mut names = store_accepted(&ok, dest.path(), &m).unwrap();
+        names.sort();
+        assert_eq!(names, ["a.txt", "b.txt", "caf\u{e9}.txt"]);
+
+        for files in [
+            &[("./a.txt", &b"A"[..]), ("./evil.desktop", b"X")][..],
+            &[("./a.txt", b"A"), ("./a.txt", b"A")],
+            &[("./a.txt", b"AB")],
+            &[("./a.txt/x", b"A")],
+            &[("./Folder", b"F")],
+        ] {
+            let dest = tempfile::tempdir().unwrap();
+            let err = store_accepted(&dvzip(&cpio(files)), dest.path(), &m).unwrap_err();
+            assert!(
+                matches!(err, ArchiveError::Unaccepted(_)),
+                "{files:?}: {err}"
+            );
+            assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0, "{files:?}");
+        }
     }
 
     fn listing(dir: &Path) -> Vec<String> {
@@ -1660,6 +1785,7 @@ mod tests {
             FailAfter(&archive[..archive.len() - 10]),
             dest.path(),
             &limits(1 << 20),
+            None,
             &partials,
             &ExtractProgress::new(),
         )
@@ -1699,6 +1825,7 @@ mod tests {
                 StallAfter(&archive[..cut]),
                 dest.path(),
                 &limits(1 << 20),
+                None,
                 &Partials::new(),
                 &progress,
             )
@@ -1765,6 +1892,7 @@ mod tests {
             &mut source,
             &dest_path,
             &limits(1 << 20),
+            None,
             &Partials::new(),
             &ExtractProgress::new(),
         )
