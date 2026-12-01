@@ -838,6 +838,7 @@ pub fn cmd_watch(args: &[String]) -> i32 {
     let mut starts: std::collections::VecDeque<(String, u64)> = std::collections::VecDeque::new();
     // Links the receiver said to open, each named just before its `link stored as` record.
     let mut to_open: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut opened: std::collections::VecDeque<std::time::Instant> = Default::default();
     // The radio backend may end the window before the computer sleeps, and
     // nothing else brings it back (window::cmd_resume). This process lives
     // exactly as long as the window, and it wakes every second.
@@ -886,7 +887,7 @@ pub fn cmd_watch(args: &[String]) -> i32 {
         let open = match &names {
             ArrivalNames::Link(name) => to_open.remove(name),
             ArrivalNames::Stored { .. } => false,
-        };
+        } && may_open(&mut opened, std::time::Instant::now());
         let started = match &names {
             // A link is stored as its Ask is answered: the whole transfer.
             ArrivalNames::Link(_) => Some(unix_millis()),
@@ -1076,6 +1077,28 @@ pub fn arrivals(line: &str) -> Option<ArrivalNames> {
 fn link_to_open(line: &str) -> Option<&str> {
     let name = receiver_info(line)?.strip_prefix("open link ")?;
     link_name_ok(name).then_some(name)
+}
+
+/// Links opened automatically in any minute; more are saved but not opened.
+const OPENS_PER_MINUTE: usize = 15;
+
+/// Whether one more link may open now, given those `opened` before.
+fn may_open(
+    opened: &mut std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    let minute = std::time::Duration::from_secs(60);
+    while opened
+        .front()
+        .is_some_and(|&at| now.duration_since(at) >= minute)
+    {
+        opened.pop_front();
+    }
+    if opened.len() >= OPENS_PER_MINUTE {
+        return false;
+    }
+    opened.push_back(now);
+    true
 }
 
 /// A link file name as the receiver's `store_link` makes it.
@@ -1676,6 +1699,21 @@ mod tests {
         ] {
             assert_eq!(link_to_open(&forged), None, "{forged}");
         }
+    }
+
+    #[test]
+    fn at_most_fifteen_links_open_in_any_minute() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut opened = std::collections::VecDeque::new();
+        for i in 0..OPENS_PER_MINUTE as u64 {
+            assert!(may_open(&mut opened, at(i)), "open {i}");
+        }
+        assert!(!may_open(&mut opened, at(30)));
+        assert!(!may_open(&mut opened, at(59)));
+        // The first open is a minute old at 60 s, so one more may open then.
+        assert!(may_open(&mut opened, at(60)));
+        assert!(!may_open(&mut opened, at(60)));
     }
 
     #[test]
