@@ -108,6 +108,7 @@ Panel {
   readonly property color note: Qt.darker(foreground, 1.22)
   property bool windowOpen: false
   property bool settingsOpen: false
+  property bool openLinksOpen: false
   property string cursorTarget: ""
   property var received: []
   property real seenUntil: -1
@@ -214,8 +215,11 @@ Panel {
     if (settingsOpen) {
       targets.push("name", "folder")
       if (receiveMode !== "") targets.push("askFirst")
-      if (openLinks !== "")
-        for (var o = 0; o < openLinksChoices.length; o++) targets.push("openLinks:" + openLinksChoices[o].arg)
+      if (openLinks !== "") {
+        targets.push("openLinks")
+        if (openLinksOpen)
+          for (var o = 0; o < openLinksChoices.length; o++) targets.push("openLinks:" + openLinksChoices[o].arg)
+      }
     }
     return targets
   }
@@ -224,7 +228,8 @@ Panel {
     if (key.indexOf("peer:") === 0) return "send"
     if (key === "slider") return "window"
     if (key.indexOf("sender:") === 0 || key === "senderField" || key === "everyone" || key === "contacts") return "audience"
-    if (key === "name" || key === "folder" || key === "askFirst" || key.indexOf("openLinks:") === 0) return "settings"
+    if (key.indexOf("openLinks:") === 0) return "openLinks"
+    if (key === "name" || key === "folder" || key === "askFirst" || key === "openLinks") return "settings"
     if (key.indexOf("received:") === 0) return "received"
     if (key === "received") return "window"
     return ""
@@ -273,6 +278,7 @@ Panel {
     else if (target === "senderField") senderField.forceActiveFocus()
     else if (target === "folder") pickDownloadDir()
     else if (target === "askFirst") setReceiveMode(receiveMode === "ask" ? "auto" : "ask")
+    else if (target === "openLinks") openLinksOpen = !openLinksOpen
     else if (target.indexOf("openLinks:") === 0) setOpenLinks(target.substring(10))
     else if (target.indexOf("peer:") === 0) sendTo(target.substring(5))
   }
@@ -298,6 +304,7 @@ Panel {
     property string value
     property color valueColor: root.note
     property bool open: false
+    property color labelColor: root.foreground
     signal clicked()
 
     hasCursor: root.cursorTarget === key
@@ -326,7 +333,7 @@ Panel {
       text: row.label
       textFormat: Text.PlainText
       elide: Text.ElideRight
-      color: root.foreground
+      color: row.labelColor
       font.family: root.fontFamily
       font.pixelSize: Style.font.body
     }
@@ -372,6 +379,7 @@ Panel {
     property string key
     property string label
     property bool chosen: false
+    property real indent: 0
     signal picked()
 
     hasCursor: root.cursorTarget === key
@@ -381,7 +389,7 @@ Panel {
 
     Text {
       anchors.left: parent.left
-      anchors.leftMargin: root.textColumn
+      anchors.leftMargin: root.textColumn + choice.indent
       anchors.right: choiceMark.left
       anchors.verticalCenter: parent.verticalCenter
       text: choice.label
@@ -1479,6 +1487,7 @@ Panel {
       shownSince = -1
       windowOpen = false
       settingsOpen = false
+      openLinksOpen = false
       cursorTarget = ""
       removingSender = ""
     }
@@ -2146,20 +2155,20 @@ Panel {
               }
             }
 
-            Column {
+            DisclosureRow {
               visible: root.openLinks !== ""
-              width: parent.width
-              spacing: Style.space(2)
+              key: "openLinks"
+              label: "Open links"
+              labelColor: root.note
+              value: (root.openLinksChoices.find(function(c) { return c.arg === root.openLinks }) || { label: "" }).label
+              open: root.openLinksOpen
+              onClicked: root.openLinksOpen = !root.openLinksOpen
+            }
 
-              Text {
-                x: root.textColumn
-                height: implicitHeight + Style.space(4)
-                verticalAlignment: Text.AlignVCenter
-                text: "Open received links"
-                color: root.note
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-              }
+            Drawer {
+              open: root.openLinksOpen && root.openLinks !== ""
+              spacing: Style.space(2)
+              bottomPadding: Style.space(4)
 
               Repeater {
                 model: root.openLinksChoices
@@ -2167,6 +2176,7 @@ Panel {
                   required property var modelData
                   key: "openLinks:" + modelData.arg
                   label: modelData.label
+                  indent: Style.space(14)
                   chosen: root.openLinks === modelData.arg
                   onPicked: root.setOpenLinks(modelData.arg)
                 }
@@ -2174,7 +2184,7 @@ Panel {
 
               Text {
                 visible: root.openLinks === "always"
-                x: root.textColumn
+                x: root.textColumn + Style.space(14)
                 width: parent.width - x - root.rowInset
                 wrapMode: Text.WordWrap
                 text: "While you're visible to Everyone, anyone nearby can open a web page here."
