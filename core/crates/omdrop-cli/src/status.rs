@@ -739,8 +739,15 @@ pub fn cmd_open_links(args: &[String]) -> i32 {
     let was = open_links();
     save_receiver_setting("open-links", &args[0], "the open-links setting");
     // The receiver decides at start whether to ask for the sender's certificate, which Contacts needs.
-    if (was == "contacts") != (args[0] == "contacts") && receiving() {
+    if (was == "contacts") != (args[0] == "contacts")
+        && receiving()
+        && run("systemctl", &["--user", "restart", UNIT]) != 0
+    {
+        save_receiver_setting("open-links", was, "the open-links setting");
         run_quiet("systemctl", &["--user", "restart", UNIT]);
+        die(format!(
+            "the receiver did not restart, so open-links stays {was}"
+        ));
     }
     0
 }
