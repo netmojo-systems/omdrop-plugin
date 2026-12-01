@@ -48,11 +48,40 @@ fn plural(n: usize, one: &str) -> String {
         format!("{n} {one}s")
     }
 }
-/// Characters a body line may hold: the shell shows two body lines and opens the
-/// rest on hover, which would push the buttons down under the pointer.
-const LINE_CHARS: usize = 36;
+/// Characters a body line surely holds, and the lines the shell shows before
+/// opening the rest on hover, which would push the buttons down under the pointer.
+const LINE_CHARS: usize = 44;
+const BODY_LINES: usize = 2;
 const SENDER_CHARS: usize = 32;
-/// As many names as fit one body line, then how many more there are.
+/// Characters one of several names keeps, so a few fit the body.
+const NAME_CHARS: usize = 20;
+/// `name` cut to `max` characters in its stem, keeping a short extension.
+fn clip_name(name: &str, max: usize) -> String {
+    let (stem, ext) = omdrop_proto::archive::split_ext(name);
+    let ext_len = ext.chars().count();
+    if name.chars().count() <= max || ext_len > 6 || ext_len + 2 > max {
+        return clip(name, max);
+    }
+    clip(stem, max - ext_len) + ext
+}
+/// Lines `text` takes when wrapped at spaces to `LINE_CHARS`, as the shell wraps it.
+fn wrapped_lines(text: &str) -> usize {
+    let (mut lines, mut col) = (1, 0);
+    for word in text.split(' ') {
+        let w = word.chars().count();
+        if col > 0 && col + 1 + w <= LINE_CHARS {
+            col += 1 + w;
+            continue;
+        }
+        if col > 0 {
+            lines += 1;
+        }
+        lines += w.saturating_sub(1) / LINE_CHARS;
+        col = if w == 0 { 0 } else { (w - 1) % LINE_CHARS + 1 };
+    }
+    lines
+}
+/// The names, comma-separated, as many as fit the body, then how many more there are.
 fn names_line(names: &[String]) -> String {
     let more = |rest: usize| {
         if rest > 0 {
@@ -64,22 +93,26 @@ fn names_line(names: &[String]) -> String {
     let mut shown = String::new();
     let mut count = 0;
     for (i, name) in names.iter().enumerate() {
-        let sep = if count == 0 { "" } else { ", " };
-        let len = shown.chars().count() + sep.len() + name.chars().count();
-        if len + more(names.len() - i - 1).chars().count() > LINE_CHARS {
+        let name = clip_name(
+            name,
+            if names.len() == 1 {
+                LINE_CHARS
+            } else {
+                NAME_CHARS
+            },
+        );
+        let next = if count == 0 {
+            name
+        } else {
+            format!("{shown}, {name}")
+        };
+        if wrapped_lines(&(next.clone() + &more(names.len() - i - 1))) > BODY_LINES {
             break;
         }
-        shown.push_str(sep);
-        shown.push_str(name);
+        shown = next;
         count += 1;
     }
-    match names.first() {
-        Some(first) if count == 0 => {
-            let suffix = more(names.len() - 1);
-            clip(first, LINE_CHARS - suffix.chars().count()) + &suffix
-        }
-        _ => shown + &more(names.len() - count),
-    }
+    shown + &more(names.len() - count)
 }
 fn links(ask: &Dictionary) -> bool {
     match ask.get("TransferType") {
@@ -88,15 +121,14 @@ fn links(ask: &Dictionary) -> bool {
         _ => false,
     }
 }
-/// The card's headline, naming the sender, and its two-line body: what is
-/// offered, and the names, both short enough never to wrap.
+/// The card's headline, naming the sender and what is offered, and its body:
+/// the names, short enough that the shell never opens more of it on hover.
 fn description(ask: &Dictionary) -> (String, String) {
     let sender = clean(
         ask.get("SenderComputerName")
             .and_then(Value::as_string)
             .unwrap_or("Unknown device"),
     );
-    let headline = format!("AirDrop from {}", clip(&sender, SENDER_CHARS));
     let empty = Vec::new();
     let (summary, names) = if links(ask) {
         let urls: Vec<&str> = ask
@@ -152,8 +184,8 @@ fn description(ask: &Dictionary) -> (String, String) {
             .collect::<Vec<_>>();
         (plural(files.len(), "file") + &size, names)
     };
-    let body = format!("{}\n{}", escape(&summary), escape(&names_line(&names)));
-    (headline, body)
+    let headline = format!("AirDrop from {}: {summary}", clip(&sender, SENDER_CHARS));
+    (headline, escape(&names_line(&names)))
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -609,7 +641,7 @@ fn prompt_watching(
                     _ => None,
                 };
                 if let Some(ended) = ended {
-                    let summary = format!("{headline} {ended}");
+                    let summary = format!("{headline} — {ended}");
                     quietly(omarchy_notify(program, id, &summary, description, None));
                 }
             }
@@ -734,11 +766,9 @@ mod tests {
             ),
         );
         let (headline, body) = description(&ask);
-        assert_eq!(headline, "AirDrop from Unknown device");
-        assert_eq!(
-            body,
-            "12 files, 48.0 MiB\nholiday.jpg, holiday.jpg (+10 more)"
-        );
+        assert_eq!(headline, "AirDrop from Unknown device: 12 files, 48.0 MiB");
+        assert_eq!(body, format!("{} (+7 more)", ["holiday.jpg"; 5].join(", ")));
+        assert!(wrapped_lines(&body) <= BODY_LINES);
         ask.insert(
             "TransferType".into(),
             Value::Dictionary(Dictionary::from_iter([(
@@ -750,12 +780,19 @@ mod tests {
             "Items".into(),
             Value::Array(vec![Value::String("https://unseen.example/x".into())]),
         );
-        let (_, body) = description(&ask);
-        assert_eq!(body, "1 link\nunseen.example");
+        let (headline, body) = description(&ask);
+        assert!(headline.ends_with(": 1 link"), "{headline}");
+        assert_eq!(body, "unseen.example");
     }
     #[test]
-    fn the_card_body_is_two_lines_that_never_wrap() {
-        let long = "B8E69BEA-0E54-4B5A-A2D8-D45970C25F15.JPG";
+    fn the_card_body_lists_names_in_two_lines() {
+        let uuid = |c: char| {
+            format!(
+                "{}-0E54-4B5A-A2D8-D45970C25F15.JPG",
+                c.to_string().repeat(8)
+            )
+        };
+        let names: Vec<String> = "ABC".chars().map(uuid).collect();
         let ask = Dictionary::from_iter([
             (
                 "SenderComputerName".to_string(),
@@ -764,11 +801,11 @@ mod tests {
             (
                 "Files".to_string(),
                 Value::Array(
-                    [long, "b.jpg"]
+                    names
                         .iter()
                         .map(|n| {
                             Value::Dictionary(Dictionary::from_iter([
-                                ("FileName".to_string(), Value::String((*n).into())),
+                                ("FileName".to_string(), Value::String(n.clone())),
                                 ("FileSize".to_string(), Value::Integer(1.into())),
                             ]))
                         })
@@ -777,17 +814,19 @@ mod tests {
             ),
         ]);
         let (headline, body) = description(&ask);
-        assert_eq!(headline, "AirDrop from A very long device name & more,…");
+        assert_eq!(
+            headline,
+            "AirDrop from A very long device name & more,…: 3 files, 3 bytes"
+        );
         assert_eq!(
             body,
-            "2 files, 2 bytes\nB8E69BEA-0E54-4B5A-A2D8-D… (+1 more)"
+            "AAAAAAAA-0E54-4….JPG, BBBBBBBB-0E54-4….JPG, CCCCCCCC-0E54-4….JPG"
         );
-        assert!(body.lines().all(|l| l.chars().count() <= LINE_CHARS));
-        assert_eq!(
-            names_line(&["a.jpg".into(), "b.jpg".into()]),
-            "a.jpg, b.jpg"
-        );
+        assert!(wrapped_lines(&body) <= BODY_LINES);
+        assert_eq!(names_line(&[uuid('A')]), uuid('A'));
         assert_eq!(names_line(&["a & b.jpg".into()]), "a & b.jpg");
+        assert_eq!(wrapped_lines(&"x".repeat(LINE_CHARS + 1)), 2);
+        assert_eq!(wrapped_lines(&format!("{} y", "x".repeat(LINE_CHARS))), 2);
     }
     #[test]
     fn standard_backend_only_accepts_explicit_accept() {
@@ -1301,11 +1340,11 @@ mod tests {
         };
         let requests = dir.path().join("requests");
         for (cancelled, outcome, summary) in [
-            (false, Outcome::TimedOut, "AirDrop request timed out"),
+            (false, Outcome::TimedOut, "AirDrop request — timed out"),
             (
                 true,
                 Outcome::SenderGone,
-                "AirDrop request cancelled by the sender",
+                "AirDrop request — cancelled by the sender",
             ),
         ] {
             // The sender leaves only once the card is up.
