@@ -104,6 +104,8 @@ Panel {
 
   readonly property real rowInset: Style.space(10)
   readonly property real textColumn: rowInset + Style.font.display + Style.space(14)
+  // How far a row's sub-list sits in from the row that opens it.
+  readonly property real subIndent: Style.space(14)
   readonly property real settingInset: textColumn + Style.space(64)
   readonly property color note: Qt.darker(foreground, 1.22)
   property bool windowOpen: false
@@ -1780,7 +1782,7 @@ Panel {
 
                 Item {
                   id: arrivalThumbBox
-                  x: root.rowInset - Style.space(1.6)
+                  x: root.rowInset - Style.space(1.6) + root.subIndent
                   width: Style.font.display
                   height: width
                   anchors.verticalCenter: parent.verticalCenter
@@ -1811,7 +1813,7 @@ Panel {
 
                 Text {
                   anchors.left: parent.left
-                  anchors.leftMargin: root.textColumn
+                  anchors.leftMargin: root.textColumn + root.subIndent
                   anchors.right: arrivalTime.left
                   anchors.rightMargin: Style.space(8)
                   anchors.verticalCenter: parent.verticalCenter
@@ -2176,7 +2178,7 @@ Panel {
                   required property var modelData
                   key: "openLinks:" + modelData.arg
                   label: modelData.label
-                  indent: Style.space(14)
+                  indent: root.subIndent
                   chosen: root.openLinks === modelData.arg
                   onPicked: root.setOpenLinks(modelData.arg)
                 }
@@ -2184,7 +2186,7 @@ Panel {
 
               Text {
                 visible: root.openLinks === "always"
-                x: root.textColumn + Style.space(14)
+                x: root.textColumn + root.subIndent
                 width: parent.width - x - root.rowInset
                 wrapMode: Text.WordWrap
                 text: "While you're visible to Everyone, anyone nearby can open a web page here."
