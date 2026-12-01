@@ -214,7 +214,8 @@ Panel {
     if (settingsOpen) {
       targets.push("name", "folder")
       if (receiveMode !== "") targets.push("askFirst")
-      if (openLinks !== "") targets.push("openLinks")
+      if (openLinks !== "")
+        for (var o = 0; o < openLinksChoices.length; o++) targets.push("openLinks:" + openLinksChoices[o].arg)
     }
     return targets
   }
@@ -223,7 +224,7 @@ Panel {
     if (key.indexOf("peer:") === 0) return "send"
     if (key === "slider") return "window"
     if (key.indexOf("sender:") === 0 || key === "senderField" || key === "everyone" || key === "contacts") return "audience"
-    if (key === "name" || key === "folder" || key === "askFirst" || key === "openLinks") return "settings"
+    if (key === "name" || key === "folder" || key === "askFirst" || key.indexOf("openLinks:") === 0) return "settings"
     if (key.indexOf("received:") === 0) return "received"
     if (key === "received") return "window"
     return ""
@@ -272,7 +273,7 @@ Panel {
     else if (target === "senderField") senderField.forceActiveFocus()
     else if (target === "folder") pickDownloadDir()
     else if (target === "askFirst") setReceiveMode(receiveMode === "ask" ? "auto" : "ask")
-    else if (target === "openLinks") stepOpenLinks(1, true)
+    else if (target.indexOf("openLinks:") === 0) setOpenLinks(target.substring(10))
     else if (target.indexOf("peer:") === 0) sendTo(target.substring(5))
   }
 
@@ -448,9 +449,9 @@ Panel {
   // Which received web links open at once: the saved `omdrop open-links`.
   property string openLinks: ""
   readonly property var openLinksChoices: [
-    { arg: "always", label: "Always", tip: "Open every received web link at once. In Everyone mode, anyone nearby can send one." },
-    { arg: "never", label: "Never", tip: "Save received links to Downloads; click the card to open one" },
-    { arg: "contacts", label: "Contacts", tip: "Open web links from known contacts at once; save the rest" }
+    { arg: "always", label: "Always" },
+    { arg: "never", label: "Never" },
+    { arg: "contacts", label: "Contacts" }
   ]
 
   // Who may send: "everyone" or "contacts" (the saved `omdrop visibility`),
@@ -1388,12 +1389,6 @@ Panel {
     openLinksProc.command = [root.cli, "open-links", mode]
     openLinksProc.running = true
   }
-  function stepOpenLinks(dx, wrap) {
-    var i = openLinksChoices.findIndex(function(c) { return c.arg === openLinks })
-    var n = openLinksChoices.length
-    var next = wrap ? (i + dx + n) % n : Math.max(0, Math.min(n - 1, i + dx))
-    setOpenLinks(openLinksChoices[next].arg)
-  }
 
   function applyStatus(text) {
     try {
@@ -1558,7 +1553,6 @@ Panel {
       onMoveRequested: function(dx, dy) {
         if (dy !== 0) root.moveCursor(dy)
         else if (root.cursorTarget === "slider") root.stepWindow(dx)
-        else if (root.cursorTarget === "openLinks") root.stepOpenLinks(dx, false)
         else if (root.cursorTarget.indexOf("received:") === 0) root.revealedArrival = dx > 0 ? root.cursorTarget : ""
       }
       onTextKey: function(t) {
@@ -2152,48 +2146,41 @@ Panel {
               }
             }
 
-            Item {
+            Column {
               visible: root.openLinks !== ""
               width: parent.width
-              implicitHeight: openLinksLabel.implicitHeight + Style.space(6) + openLinksRow.implicitHeight
+              spacing: Style.space(2)
 
               Text {
-                id: openLinksLabel
                 x: root.textColumn
+                height: implicitHeight + Style.space(4)
+                verticalAlignment: Text.AlignVCenter
                 text: "Open received links"
                 color: root.note
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
               }
 
-              // Under its label, not beside it: three words do not fit the field column.
-              Row {
-                id: openLinksRow
-                anchors.top: openLinksLabel.bottom
-                anchors.topMargin: Style.space(6)
-                anchors.left: parent.left
-                anchors.leftMargin: root.textColumn
-                anchors.right: parent.right
-                anchors.rightMargin: root.rowInset
-                spacing: Style.space(4)
-
-                Repeater {
-                  model: root.openLinksChoices
-                  delegate: Button {
-                    required property var modelData
-                    width: (openLinksRow.width - 2 * openLinksRow.spacing) / 3
-                    bordered: true
-                    selected: root.openLinks === modelData.arg
-                    hasCursor: selected && root.cursorTarget === "openLinks"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    fontSize: Style.font.body
-                    text: modelData.label
-                    tooltipText: modelData.tip
-                    onClicked: root.setOpenLinks(modelData.arg)
-                    onHovered: function(isHovered) { root.hoverCursor("openLinks", isHovered) }
-                  }
+              Repeater {
+                model: root.openLinksChoices
+                delegate: ChoiceRow {
+                  required property var modelData
+                  key: "openLinks:" + modelData.arg
+                  label: modelData.label
+                  chosen: root.openLinks === modelData.arg
+                  onPicked: root.setOpenLinks(modelData.arg)
                 }
+              }
+
+              Text {
+                visible: root.openLinks === "always"
+                x: root.textColumn
+                width: parent.width - x - root.rowInset
+                wrapMode: Text.WordWrap
+                text: "While you're visible to Everyone, anyone nearby can open a web page here."
+                color: root.note
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
               }
             }
           }
