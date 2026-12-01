@@ -743,11 +743,9 @@ Panel {
       onStreamFinished: root.lastError = text.trim()
     }
     onExited: function(code) {
-      var pending = root.windowAfterStart
-      root.windowAfterStart = false
+      if (code !== 0) root.windowAfterStart = false
       root.busy = false
       if (code === 0) root.lastError = ""
-      if (pending && code === 0) root.applyWindow()
       root.refreshStatus()
     }
   }
@@ -1356,7 +1354,11 @@ Panel {
       deviceName = s.name || ""
       downloadDir = s.dir || ""
       blockedReason = s.reason || ""
-      syncWindowToRunning(s.mode || "off")
+      // A choice made while turning on waits for the first status after the start: a start cancelled by `omdrop off` also exits 0.
+      var windowPending = windowAfterStart && !busy
+      if (windowPending) windowAfterStart = false
+      if (windowPending && receiving) applyWindow()
+      else syncWindowToRunning(s.mode || "off")
       if (!soundProc.running) soundOn = s.sound !== false
       if (!audienceProc.running) audience = s.visibility === "contacts" ? "contacts" : "everyone"
       senders = s.senders || 0
