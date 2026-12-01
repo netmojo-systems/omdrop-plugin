@@ -3914,6 +3914,93 @@ fn receive_mode_cannot_offer_confirmation_with_the_python_fallback() {
 }
 
 #[test]
+fn open_links_is_saved_and_reported_and_needs_the_rust_receiver() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let (out, _) = f.run(&["open-links", "always"], &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Rust receiver"));
+    let native = f.root.join("native");
+    std::fs::create_dir(&native).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_omdrop"), native.join("omdrop")).unwrap();
+    write_exec(&native.join("omdrop-receiver"), "#!/bin/sh\nexit 0\n");
+    std::fs::remove_file(&f.omdrop).unwrap();
+    std::os::unix::fs::symlink(native.join("omdrop"), &f.omdrop).unwrap();
+    let native_env = [("OMDROP_IMPLEMENTATION", "")];
+    let (out, _) = f.run(&["open-links"], &native_env);
+    assert_eq!(out.stdout, b"never\n");
+    for mode in ["contacts", "always", "never"] {
+        let (out, _) = f.run(&["open-links", mode], &native_env);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let path = f.root.join("home/.config/omdrop/open-links");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{mode}\n"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let (out, _) = f.run(&["status", "--json"], &native_env);
+        let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(status["open_links"], mode);
+    }
+    let (out, _) = f.run(&["open-links", "everyone"], &native_env);
+    assert!(!out.status.success());
+}
+
+/// Only a link the receiver said to open is handed to `handle --open`.
+#[test]
+fn watch_opens_only_the_links_the_receiver_names() {
+    let f = Fixture::new();
+    let opened = arrival(&f, "a.url");
+    let saved = arrival(&f, "b.url");
+    let journal = [
+        format!("{TS}open link a.url"),
+        format!("{TS}link stored as a.url -> https://example.com/a"),
+        "open link b.url".to_string(),
+        format!("{TS}link stored as b.url -> https://example.com/b"),
+    ]
+    .join("\n");
+    let (out, ev) = f.run(&["watch", "--window", "10m"], &[("JOURNAL", &journal)]);
+    assert!(out.status.success());
+    let handled = |p: &Path| {
+        ev.lines()
+            .find(|l| l.contains(" handle ") && l.ends_with(&format!(" {}", p.display())))
+            .unwrap_or_else(|| panic!("{} not handled:\n{ev}", p.display()))
+            .to_string()
+    };
+    assert!(handled(&opened).contains(" --open "), "{ev}");
+    assert!(!handled(&saved).contains(" --open "), "{ev}");
+}
+
+#[test]
+fn handle_open_opens_only_a_web_link() {
+    let f = Fixture::new();
+    write_exec(
+        &f.root.join("bin/omarchy-launch-browser"),
+        "#!/bin/sh\nprintf 'omarchy-launch-browser %s\\n' \"$*\" >> \"$CAPTURE\"\n",
+    );
+    let web = arrival(&f, "web.url");
+    std::fs::write(&web, "[InternetShortcut]\nURL=https://example.com/a\n").unwrap();
+    let (out, ev) = f.run(&["handle", "--open", web.to_str().unwrap()], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        ev.contains("omarchy-launch-browser https://example.com/a\n"),
+        "{ev}"
+    );
+    assert!(ev.contains("Opened in your browser"), "{ev}");
+
+    let f = Fixture::new();
+    write_exec(
+        &f.root.join("bin/omarchy-launch-browser"),
+        "#!/bin/sh\nprintf 'omarchy-launch-browser %s\\n' \"$*\" >> \"$CAPTURE\"\n",
+    );
+    let local = arrival(&f, "local.url");
+    std::fs::write(&local, "[InternetShortcut]\nURL=file:///etc/passwd\n").unwrap();
+    let (_, ev) = f.run(&["handle", "--open", local.to_str().unwrap()], &[]);
+    assert!(!ev.contains("omarchy-launch-browser"), "{ev}");
+    assert!(!ev.contains("Opened in your browser"), "{ev}");
+}
+
+#[test]
 fn receive_answer_only_replies_to_a_live_private_request() {
     use std::os::unix::net::UnixDatagram;
     use std::time::Duration;

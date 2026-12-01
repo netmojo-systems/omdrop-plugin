@@ -724,16 +724,26 @@ pub fn cmd_received(args: &[OsString]) -> i32 {
 /// treats the timeout as a floor of 5 s for low urgency, and this toast is
 /// the only place the name of what landed appears.
 pub fn cmd_handle(args: &[OsString]) -> i32 {
-    const USAGE: &str = "usage: omdrop handle [--started MS] FILE";
-    let (started, args) = match args {
-        [flag, ms, rest @ ..] if flag == "--started" => {
-            match ms.to_str().and_then(|ms| ms.parse::<u64>().ok()) {
-                Some(ms) => (Some(ms), rest),
-                None => die(USAGE),
+    const USAGE: &str = "usage: omdrop handle [--started MS] [--open] FILE";
+    let mut started = None;
+    let mut open = false;
+    let mut args = args;
+    loop {
+        match args {
+            [flag, ms, rest @ ..] if flag == "--started" => {
+                match ms.to_str().and_then(|ms| ms.parse::<u64>().ok()) {
+                    Some(ms) => started = Some(ms),
+                    None => die(USAGE),
+                }
+                args = rest;
             }
+            [flag, rest @ ..] if flag == "--open" => {
+                open = true;
+                args = rest;
+            }
+            _ => break,
         }
-        _ => (None, args),
-    };
+    }
     let Some(f) = args.first().filter(|a| !a.is_empty()) else {
         die(USAGE);
     };
@@ -758,7 +768,11 @@ pub fn cmd_handle(args: &[OsString]) -> i32 {
         started,
     );
     let where_ = tildify(&dirname(f.as_os_str()).to_string_lossy());
-    let what = if have("wl-copy") {
+    // `--open` comes only from `watch`, for a link the receiver said to open;
+    // open_link still refuses anything but a web link, and says so itself.
+    let what = if open && is_link_file(f.as_os_str()) && open_link(f) == 0 {
+        format!("Opened in your browser, saved to {where_}/")
+    } else if have("wl-copy") {
         format!("Copied to clipboard, saved to {where_}/")
     } else {
         format!("Saved to {where_}/")
@@ -822,6 +836,9 @@ pub fn cmd_watch(args: &[String]) -> i32 {
     // Transfers with an announced file, for --once.
     let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut starts: std::collections::VecDeque<(String, u64)> = std::collections::VecDeque::new();
+    // Links the receiver said to open, each named just before its `link stored as` record.
+    let mut to_open: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut opened: std::collections::VecDeque<std::time::Instant> = Default::default();
     // The radio backend may end the window before the computer sleeps, and
     // nothing else brings it back (window::cmd_resume). This process lives
     // exactly as long as the window, and it wakes every second.
@@ -857,9 +874,20 @@ pub fn cmd_watch(args: &[String]) -> i32 {
             starts.push_back((tid.to_owned(), unix_millis()));
             continue;
         }
+        if let Some(name) = link_to_open(line) {
+            if to_open.len() == STARTS_KEPT {
+                to_open.clear();
+            }
+            to_open.insert(name.to_owned());
+            continue;
+        }
         let Some(names) = arrivals(line) else {
             continue;
         };
+        let open = match &names {
+            ArrivalNames::Link(name) => to_open.remove(name),
+            ArrivalNames::Stored { .. } => false,
+        } && may_open(&mut opened, std::time::Instant::now());
         let started = match &names {
             // A link is stored as its Ask is answered: the whole transfer.
             ArrivalNames::Link(_) => Some(unix_millis()),
@@ -882,6 +910,9 @@ pub fn cmd_watch(args: &[String]) -> i32 {
             let mut handle: Vec<&OsStr> = vec!["handle".as_ref()];
             if let Some(ms) = &started {
                 handle.extend::<[&OsStr; 2]>(["--started".as_ref(), ms.as_ref()]);
+            }
+            if open {
+                handle.push("--open".as_ref());
             }
             handle.push(path.as_os_str());
             // In its own transient unit, like `off` below: stopping this
@@ -1034,12 +1065,45 @@ pub fn arrivals(line: &str) -> Option<ArrivalNames> {
     }
     let rest = msg.strip_prefix("link stored as ")?;
     let (name, url) = rest.split_once(" -> ")?;
-    let name_ok = name.len() > 4 && name.ends_with(".url") && !name.contains([' ', '/']);
+    let name_ok = link_name_ok(name);
     let url_rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let url_ok = !url_rest.is_empty() && !url_rest.contains(char::is_whitespace);
     (name_ok && url_ok).then(|| ArrivalNames::Link(name.to_string()))
+}
+
+/// The link the receiver says to open on arrival: `open link NAME.url`.
+fn link_to_open(line: &str) -> Option<&str> {
+    let name = receiver_info(line)?.strip_prefix("open link ")?;
+    link_name_ok(name).then_some(name)
+}
+
+/// Links opened automatically in any minute; more are saved but not opened.
+const OPENS_PER_MINUTE: usize = 15;
+
+/// Whether one more link may open now, given those `opened` before.
+fn may_open(
+    opened: &mut std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    let minute = std::time::Duration::from_secs(60);
+    while opened
+        .front()
+        .is_some_and(|&at| now.duration_since(at) >= minute)
+    {
+        opened.pop_front();
+    }
+    if opened.len() >= OPENS_PER_MINUTE {
+        return false;
+    }
+    opened.push_back(now);
+    true
+}
+
+/// A link file name as the receiver's `store_link` makes it.
+fn link_name_ok(name: &str) -> bool {
+    name.len() > 4 && name.ends_with(".url") && !name.contains([' ', '/'])
 }
 
 /// K or N of a `(K/N)` record number: 1 to 512 (an upload's member limit),
@@ -1617,6 +1681,39 @@ mod tests {
             .map(|x| (x.time, x.started))
             .collect();
         assert_eq!(listed, vec![(10, None), (9, Some(7))]);
+    }
+
+    #[test]
+    fn only_the_receivers_own_record_opens_a_link() {
+        assert_eq!(
+            link_to_open(&format!("{TS} INFO root: open link Example.url")),
+            Some("Example.url")
+        );
+        for forged in [
+            "open link Example.url".to_string(),
+            format!("{TS} DEBUG root: open link Example.url"),
+            format!("{TS} INFO root: GET / from Mac open link Example.url"),
+            format!("{TS} INFO root: open link ../a.url"),
+            format!("{TS} INFO root: open link a b.url"),
+            format!("{TS} INFO root: open link Example.webloc"),
+        ] {
+            assert_eq!(link_to_open(&forged), None, "{forged}");
+        }
+    }
+
+    #[test]
+    fn at_most_fifteen_links_open_in_any_minute() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut opened = std::collections::VecDeque::new();
+        for i in 0..OPENS_PER_MINUTE as u64 {
+            assert!(may_open(&mut opened, at(i)), "open {i}");
+        }
+        assert!(!may_open(&mut opened, at(30)));
+        assert!(!may_open(&mut opened, at(59)));
+        // The first open is a minute old at 60 s, so one more may open then.
+        assert!(may_open(&mut opened, at(60)));
+        assert!(!may_open(&mut opened, at(60)));
     }
 
     #[test]

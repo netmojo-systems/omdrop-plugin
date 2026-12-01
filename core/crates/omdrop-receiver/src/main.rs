@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use omdrop_identity::{Identity, IdentityError, ResolveOptions};
-use omdrop_proto::contacts::{self, Visibility};
+use omdrop_proto::contacts;
 use omdrop_proto::{archive, net, tls};
 
 use crate::log::{error, info, warning};
@@ -266,24 +266,22 @@ fn run() -> i32 {
 
     // Who signed a sender's certificate is decided after the handshake by the
     // Contacts policy, which verifies the chain to Apple itself; a sender that
-    // does not chain is refused at /Discover or /Ask. Contacts Only asks for one,
-    // because it binds the sender's validation record to the connection;
-    // Everyone mode does not ask, since no code would consult it.
+    // does not chain is refused at /Discover or /Ask. It is asked for only when
+    // a policy will consult it.
     let visibility_path = contacts::visibility_path();
-    let client_auth = if contacts::visibility(&visibility_path) == Visibility::Contacts
-        || peercert_dir.is_some()
-    {
-        let pems: Vec<&[u8]> = std::iter::once(omdrop_identity::apple::ROOT_CA_PEM)
-            .chain(omdrop_identity::apple::INTERMEDIATES_PEM.iter().copied())
-            .collect();
-        let hint_subjects = tls::hint_subjects(&pems).unwrap_or_else(|e| {
-            warning!("could not read Apple's CA names for the certificate request: {e}");
-            Vec::new()
-        });
-        tls::ClientAuth::Request { hint_subjects }
-    } else {
-        tls::ClientAuth::None
-    };
+    let client_auth =
+        if server::wants_sender_certificate(&visibility_path) || peercert_dir.is_some() {
+            let pems: Vec<&[u8]> = std::iter::once(omdrop_identity::apple::ROOT_CA_PEM)
+                .chain(omdrop_identity::apple::INTERMEDIATES_PEM.iter().copied())
+                .collect();
+            let hint_subjects = tls::hint_subjects(&pems).unwrap_or_else(|e| {
+                warning!("could not read Apple's CA names for the certificate request: {e}");
+                Vec::new()
+            });
+            tls::ClientAuth::Request { hint_subjects }
+        } else {
+            tls::ClientAuth::None
+        };
     let tls_config = match tls::server_config(&identity, client_auth) {
         Ok(c) => c,
         Err(e) => return fail(format!("no usable identity: {e}")),

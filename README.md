@@ -82,7 +82,7 @@ Click the icon to open the panel. The header shows the name Apple devices see, w
 - **The switch** turns receiving on and off. Right-clicking the icon does the same.
 - **Received** lists the five newest files received since you logged in. Each shows when its transfer started: the time if it was today, otherwise `yesterday` or `N days ago`. Hover over that to see the full date and time.
 - **Visible for** shows the time left. Open it to set how long you stay visible: one file, a set time, or until you turn it off.
-- **Settings** holds **Name**, the name Apple devices show, **Save to**, which opens a folder chooser, and **Ask to receive**. They default to the hostname, `~/Downloads`, and off.
+- **Settings** holds **Name**, the name Apple devices show, **Save to**, which opens a folder chooser, **Ask to receive**, and **Open links**. They default to the hostname, `~/Downloads`, off, and **Never**.
 
 The panel works from the keyboard too. `j` and `k`, or the arrow keys, move a highlight through the switch, the rows, and what an open row shows; Enter or Space acts on the highlighted item, and `h` and `l` move the **Visible for** slider. On a highlighted received file, `l` shows its full date and time and `h` hides it. With nothing highlighted, Enter turns Omdrop on or off, as `d` does. Escape closes the panel.
 
@@ -93,6 +93,14 @@ If the computer sleeps while Omdrop is on, omdrop-core brings the window back wh
 Received files are saved, copied to the clipboard, and announced in a notification. Clicking the notification opens the file.
 
 A shared link arrives as a `.url` or `.webloc` file. Clicking its notification, or double-clicking it in Files, opens it in your browser. Only `http` and `https` links open; a link to anything else, such as `file://` or `smb://`, is refused with a notification, because it was chosen by whoever sent it.
+
+With omdrop-core, **Open links** in **Settings** (or `omdrop open-links always|never|contacts`) decides which received web links open in your browser at once, as well as being saved. The row shows the current choice; click it to choose another:
+
+- **Never** (the default): none; click the notification to open one.
+- **Contacts:** links from your known senders. Omdrop checks the sender's Apple-signed record, as for Contacts Only, even while you're visible to Everyone.
+- **Always:** every link. While you're visible to Everyone, anyone nearby can then open a web page on this computer.
+
+With **Ask to receive** on, a link opens only after you accept it. At most 15 links open in any minute; any more are saved, and their notifications open them.
 
 ### Ask before receiving (omdrop-core)
 

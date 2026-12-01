@@ -400,6 +400,32 @@ fn links_cost(urls: &[&str]) -> u64 {
         .sum()
 }
 
+/// The `open-links` setting: which received links `omdrop watch` opens.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenLinks {
+    Always,
+    Never,
+    Contacts,
+}
+
+/// Read per request, like `receive-mode`. No file, or anything unreadable or
+/// unknown, is `Never`: a link opens only when the user chose it.
+pub fn open_links_setting(path: &Path) -> OpenLinks {
+    match std::fs::read_to_string(path).as_deref().map(str::trim) {
+        Ok("always") => OpenLinks::Always,
+        Ok("contacts") => OpenLinks::Contacts,
+        _ => OpenLinks::Never,
+    }
+}
+
+/// Whether the handshake asks for the sender's certificate: Contacts Only and
+/// Open links → Contacts both bind the sender's record to it. Read at start,
+/// so changing either restarts a running receiver.
+pub fn wants_sender_certificate(visibility_path: &Path) -> bool {
+    contacts::visibility(visibility_path) == Visibility::Contacts
+        || open_links_setting(&visibility_path.with_file_name("open-links")) == OpenLinks::Contacts
+}
+
 /// The URL a `links` Ask carries, stored in `dest` as an inert `.url`
 /// shortcut; returns the stored name. INI form (`[InternetShortcut]`) because
 /// it is plain text, needs no execute bit, and is what browsers and file
@@ -1070,6 +1096,25 @@ impl Conn<'_> {
         contacts::visibility(&self.settings().visibility_path)
     }
 
+    /// Whether `omdrop watch` should open this Ask's links. `Contacts` checks
+    /// the sender's record even in Everyone mode.
+    fn opens_links(&self, ask: &Dictionary, io: &Io) -> bool {
+        let path = self.settings().visibility_path.with_file_name("open-links");
+        match open_links_setting(&path) {
+            OpenLinks::Always => true,
+            OpenLinks::Never => false,
+            OpenLinks::Contacts => {
+                self.contacts_ok || {
+                    let chain = tls::peer_chain(&io.get_ref().conn);
+                    let record = ask.get("SenderRecordData").and_then(Value::as_data);
+                    let known = contacts::known_hashes(&self.settings().known_senders_path);
+                    let leaf = chain.first().map(|c| c.as_ref());
+                    contacts::decide(record, leaf, &known, &*self.server.apple).0 == Outcome::Accept
+                }
+            }
+        }
+    }
+
     fn handle(&mut self, io: &mut Io, req: &Request) -> io::Result<Flow> {
         // Acknowledge `Expect: 100-continue` up front, except for an upload,
         // whose framing and disk-relative limit are validated first.
@@ -1320,9 +1365,9 @@ impl Conn<'_> {
         }
         // A `links` transfer is Ask-only: with SUPPORTS_URL advertised, iOS
         // puts the URL in Items and sends no /Upload, so accepting the Ask IS
-        // the transfer. Store it, or the link is lost. NEVER open it: in
-        // Everyone mode any device in range could make this machine visit an
-        // arbitrary URL. A file the user clicks is all we offer.
+        // the transfer. Store it, or the link is lost. The receiver never opens
+        // one itself; the `open-links` setting decides whether `omdrop watch`
+        // does, because in Everyone mode anyone in range can send one.
         if types.iter().any(|t| t == "links") {
             let mut urls: Vec<&str> = Vec::new();
             for item in items {
@@ -1393,9 +1438,16 @@ impl Conn<'_> {
                 }
             }
             let stored_any = !urls.is_empty();
+            let open = stored_any && self.opens_links(&ask, io);
             for url in urls {
                 match store_link(url, &self.settings().dest) {
-                    Ok(stored) => info!("link stored as {stored} -> {url}"),
+                    Ok(stored) => {
+                        // Before its `link stored as` record: `watch --once` stops at that one.
+                        if open {
+                            info!("open link {stored}");
+                        }
+                        info!("link stored as {stored} -> {url}");
+                    }
                     // Answering 200 would tell the sender a lost link arrived.
                     Err(e) => return self.reject(io, req, 507, &format!("storage failed: {e}")),
                 }

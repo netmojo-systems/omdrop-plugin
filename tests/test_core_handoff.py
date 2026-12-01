@@ -206,11 +206,12 @@ class PanelRefreshTests(HandoffHarness):
         self.assertEqual(run.stdout.strip(), str(OMDROP))
         self.assertEqual(self.refreshes(), ["-q netmojo.omdrop refresh"])
 
-    def test_receive_mode_changes_refresh_the_panel(self):
-        for mode in ("ask", "auto"):
-            with self.subTest(mode=mode):
+    def test_receiver_setting_changes_refresh_the_panel(self):
+        for command, mode in (("receive-mode", "ask"), ("receive-mode", "auto"),
+                              ("open-links", "contacts"), ("open-links", "never")):
+            with self.subTest(command=command, mode=mode):
                 self.ipc_log.unlink(missing_ok=True)
-                self.assert_handed_off(self.run_omdrop("receive-mode", mode))
+                self.assert_handed_off(self.run_omdrop(command, mode))
                 self.assertEqual(self.refreshes(), ["-q netmojo.omdrop refresh"])
 
     def test_status_does_not_refresh(self):

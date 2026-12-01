@@ -108,6 +108,7 @@ Panel {
   readonly property color note: Qt.darker(foreground, 1.22)
   property bool windowOpen: false
   property bool settingsOpen: false
+  property bool openLinksOpen: false
   property string cursorTarget: ""
   property var received: []
   property real seenUntil: -1
@@ -214,6 +215,11 @@ Panel {
     if (settingsOpen) {
       targets.push("name", "folder")
       if (receiveMode !== "") targets.push("askFirst")
+      if (openLinks !== "") {
+        targets.push("openLinks")
+        if (openLinksOpen)
+          for (var o = 0; o < openLinksChoices.length; o++) targets.push("openLinks:" + openLinksChoices[o].arg)
+      }
     }
     return targets
   }
@@ -222,7 +228,8 @@ Panel {
     if (key.indexOf("peer:") === 0) return "send"
     if (key === "slider") return "window"
     if (key.indexOf("sender:") === 0 || key === "senderField" || key === "everyone" || key === "contacts") return "audience"
-    if (key === "name" || key === "folder" || key === "askFirst") return "settings"
+    if (key.indexOf("openLinks:") === 0) return "openLinks"
+    if (key === "name" || key === "folder" || key === "askFirst" || key === "openLinks") return "settings"
     if (key.indexOf("received:") === 0) return "received"
     if (key === "received") return "window"
     return ""
@@ -271,6 +278,8 @@ Panel {
     else if (target === "senderField") senderField.forceActiveFocus()
     else if (target === "folder") pickDownloadDir()
     else if (target === "askFirst") setReceiveMode(receiveMode === "ask" ? "auto" : "ask")
+    else if (target === "openLinks") openLinksOpen = !openLinksOpen
+    else if (target.indexOf("openLinks:") === 0) setOpenLinks(target.substring(10))
     else if (target.indexOf("peer:") === 0) sendTo(target.substring(5))
   }
 
@@ -295,6 +304,7 @@ Panel {
     property string value
     property color valueColor: root.note
     property bool open: false
+    property color labelColor: root.foreground
     signal clicked()
 
     hasCursor: root.cursorTarget === key
@@ -323,7 +333,7 @@ Panel {
       text: row.label
       textFormat: Text.PlainText
       elide: Text.ElideRight
-      color: root.foreground
+      color: row.labelColor
       font.family: root.fontFamily
       font.pixelSize: Style.font.body
     }
@@ -369,6 +379,7 @@ Panel {
     property string key
     property string label
     property bool chosen: false
+    property real indent: 0
     signal picked()
 
     hasCursor: root.cursorTarget === key
@@ -378,7 +389,7 @@ Panel {
 
     Text {
       anchors.left: parent.left
-      anchors.leftMargin: root.textColumn
+      anchors.leftMargin: root.textColumn + choice.indent
       anchors.right: choiceMark.left
       anchors.verticalCenter: parent.verticalCenter
       text: choice.label
@@ -443,6 +454,13 @@ Panel {
   property string downloadDir: ""
   property string blockedReason: ""
   property string receiveMode: ""
+  // Which received web links open at once: the saved `omdrop open-links`.
+  property string openLinks: ""
+  readonly property var openLinksChoices: [
+    { arg: "always", label: "Always" },
+    { arg: "never", label: "Never" },
+    { arg: "contacts", label: "Contacts" }
+  ]
 
   // Who may send: "everyone" or "contacts" (the saved `omdrop visibility`),
   // and how many people the Contacts Only allow-list holds.
@@ -1365,10 +1383,26 @@ Panel {
     receiveModeProc.running = true
   }
 
+  Process {
+    id: openLinksProc
+    stderr: StdioCollector { id: openLinksError }
+    onExited: function(code) {
+      if (code !== 0) root.lastError = openLinksError.text.trim() || "Could not save Open links"
+      root.refreshStatus()
+    }
+  }
+  function setOpenLinks(mode) {
+    if (mode === openLinks || openLinksProc.running) return
+    openLinks = mode
+    openLinksProc.command = [root.cli, "open-links", mode]
+    openLinksProc.running = true
+  }
+
   function applyStatus(text) {
     try {
       var s = JSON.parse(text)
       if (!receiveModeProc.running) receiveMode = s.receive_mode || ""
+      if (!openLinksProc.running) openLinks = s.open_links || ""
       installed = true
       var wasReceiving = receiving
       receiving = !!s.receiving
@@ -1453,6 +1487,7 @@ Panel {
       shownSince = -1
       windowOpen = false
       settingsOpen = false
+      openLinksOpen = false
       cursorTarget = ""
       removingSender = ""
     }
@@ -2117,6 +2152,45 @@ Panel {
                   text: "Show Accept and Decline before anything is saved"
                   fontFamily: root.fontFamily
                 }
+              }
+            }
+
+            DisclosureRow {
+              visible: root.openLinks !== ""
+              key: "openLinks"
+              label: "Open links"
+              labelColor: root.note
+              value: (root.openLinksChoices.find(function(c) { return c.arg === root.openLinks }) || { label: "" }).label
+              open: root.openLinksOpen
+              onClicked: root.openLinksOpen = !root.openLinksOpen
+            }
+
+            Drawer {
+              open: root.openLinksOpen && root.openLinks !== ""
+              spacing: Style.space(2)
+              bottomPadding: Style.space(4)
+
+              Repeater {
+                model: root.openLinksChoices
+                delegate: ChoiceRow {
+                  required property var modelData
+                  key: "openLinks:" + modelData.arg
+                  label: modelData.label
+                  indent: Style.space(14)
+                  chosen: root.openLinks === modelData.arg
+                  onPicked: root.setOpenLinks(modelData.arg)
+                }
+              }
+
+              Text {
+                visible: root.openLinks === "always"
+                x: root.textColumn + Style.space(14)
+                width: parent.width - x - root.rowInset
+                wrapMode: Text.WordWrap
+                text: "While you're visible to Everyone, anyone nearby can open a web page here."
+                color: root.note
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
               }
             }
           }
