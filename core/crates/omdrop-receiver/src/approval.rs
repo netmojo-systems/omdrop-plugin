@@ -127,8 +127,9 @@ enum Backend {
 }
 
 const ACTION_REPLY_GRACE: Duration = Duration::from_millis(500);
-/// How long a prompt waits for an answer.
-const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a prompt waits for an answer: just under an iPhone's own limit,
+/// about 46 s, so the receiver answers first and the phone shows "Declined".
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// How a receive request ended. Only `Accepted` lets the transfer through.
 #[derive(Debug, PartialEq, Eq)]
@@ -408,7 +409,7 @@ fn prompt_watching(
                 "--wait",
                 "--print-id",
                 "--urgency=critical",
-                "--expire-time=60000",
+                "--expire-time=45000",
                 "--app-name=Omdrop",
                 "--action=reject=Decline",
                 "--action=accept=Accept",
