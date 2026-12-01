@@ -116,6 +116,7 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
 }
 enum Backend {
+    /// Omarchy's shell, reached with `busctl` the way `omarchy-notification-send` reaches it.
     Omarchy {
         program: PathBuf,
         answer_command: PathBuf,
@@ -126,6 +127,8 @@ enum Backend {
 }
 
 const ACTION_REPLY_GRACE: Duration = Duration::from_millis(500);
+/// How long a prompt waits for an answer.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How a receive request ended. Only `Accepted` lets the transfer through.
 #[derive(Debug, PartialEq, Eq)]
@@ -205,7 +208,7 @@ pub fn request(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> bool {
 }
 
 fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
-    let backend = if let Some(program) = which("omarchy-notification-send") {
+    let backend = if which("omarchy-notification-send").is_some() {
         let Some(answer_command) = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|p| p.join("omdrop")))
@@ -213,7 +216,7 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
             return Outcome::Failed("cannot locate the omdrop command for the buttons".into());
         };
         Backend::Omarchy {
-            program,
+            program: PathBuf::from("busctl"),
             answer_command,
         }
     } else {
@@ -230,7 +233,7 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
         prompt_watching(
             &backend,
             &description(ask),
-            Duration::from_secs(30),
+            PROMPT_TIMEOUT,
             cancelled,
             &receive_answer::directory(),
             &mut |id| closed.closed(id),
@@ -240,7 +243,7 @@ fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
         prompt(
             &backend,
             &description(ask),
-            Duration::from_secs(30),
+            PROMPT_TIMEOUT,
             cancelled,
             &receive_answer::directory(),
         )
@@ -382,24 +385,22 @@ fn prompt_watching(
             program,
             answer_command,
         } => {
-            let mut command = Command::new(program);
-            command.args([
-                "-p",
-                "-u",
-                "critical",
-                "-t",
-                "30000",
+            let token = &reply.as_ref().expect("a native prompt has a reply").token;
+            let button = |label: &str, answer: &str| {
+                serde_json::json!({
+                    "label": label,
+                    "argv": [answer_command.to_string_lossy(), "receive-answer", token, answer],
+                })
+            };
+            let buttons =
+                serde_json::json!([button("Accept", "accept"), button("Decline", "decline")]);
+            omarchy_notify(
+                program,
+                0,
                 "AirDrop request",
                 description,
-            ]);
-            for (label, answer) in [("Decline", "decline"), ("Accept", "accept")] {
-                command.args(["--action", label]).arg(answer_command).args([
-                    "receive-answer",
-                    &reply.as_ref().unwrap().token,
-                    answer,
-                ]);
-            }
-            command
+                Some(&buttons.to_string()),
+            )
         }
         Backend::Standard { program } => {
             let mut command = Command::new(program);
@@ -407,7 +408,7 @@ fn prompt_watching(
                 "--wait",
                 "--print-id",
                 "--urgency=critical",
-                "--expire-time=30000",
+                "--expire-time=60000",
                 "--app-name=Omdrop",
                 "--action=reject=Decline",
                 "--action=accept=Accept",
@@ -453,10 +454,7 @@ fn prompt_watching(
         if let Some(answer) = reply.as_ref().and_then(Reply::answer) {
             break answer;
         }
-        let id = String::from_utf8_lossy(&output)
-            .lines()
-            .next()
-            .and_then(|id| id.parse().ok());
+        let id = notification_id(&output);
         if native && closed_deadline.is_none() {
             match closed(id) {
                 // Omarchy also closes the toast when launching an action command.
@@ -498,30 +496,90 @@ fn prompt_watching(
     let _ = child.wait();
     let _ = drain(&mut child, &mut output);
     // Native actions use one-use socket tokens, removed on every exit. A late
-    // click cannot approve another transfer. Critical toasts need closing too.
-    if let Some(id) = String::from_utf8_lossy(&output)
-        .lines()
-        .next()
-        .filter(|id| id.parse::<u32>().is_ok())
-    {
-        let _ = Command::new("busctl")
-            .args([
-                "--user",
-                "--timeout=2s",
-                "call",
-                "org.freedesktop.Notifications",
-                "/org/freedesktop/Notifications",
-                "org.freedesktop.Notifications",
-                "CloseNotification",
-                "u",
-                id,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    // click cannot approve another transfer.
+    if let Some(id) = notification_id(&output) {
+        match backend {
+            // The shell keeps a withdrawn card on screen, so an unanswered one is
+            // rewritten in place without its buttons.
+            Backend::Omarchy { program, .. } => {
+                let ended = match outcome {
+                    Outcome::TimedOut => Some("AirDrop request timed out"),
+                    Outcome::SenderGone => Some("AirDrop request cancelled by the sender"),
+                    Outcome::Failed(_) => Some("AirDrop request failed"),
+                    _ => None,
+                };
+                if let Some(summary) = ended {
+                    quietly(omarchy_notify(program, id, summary, description, None));
+                }
+            }
+            Backend::Standard { .. } => {
+                let mut close = Command::new("busctl");
+                close.args([
+                    "--user",
+                    "--timeout=2s",
+                    "call",
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "CloseNotification",
+                    "u",
+                    &id.to_string(),
+                ]);
+                quietly(close);
+            }
+        }
     }
     outcome
+}
+
+/// The id a notification helper printed first: `42` from notify-send, `u 42` from busctl.
+fn notification_id(output: &[u8]) -> Option<u32> {
+    let text = String::from_utf8_lossy(output);
+    let first = text.lines().next()?;
+    first.strip_prefix("u ").unwrap_or(first).parse().ok()
+}
+
+fn quietly(mut command: Command) {
+    let _ = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// A critical `omarchy-action` card, as `omarchy-notification-send` builds it,
+/// except that a click on the card runs only `true`: the shell then closes it
+/// (a dismissal, which declines), so only a button can answer. `replaces`
+/// rewrites an earlier card in place.
+fn omarchy_notify(
+    program: &Path,
+    replaces: u32,
+    summary: &str,
+    body: &str,
+    buttons: Option<&str>,
+) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args([
+            "--user",
+            "--",
+            "call",
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "Notify",
+            "susssasa{sv}i",
+            "omarchy-action",
+        ])
+        .arg(replaces.to_string())
+        .args(["", summary, body, "0"])
+        .arg(if buttons.is_some() { "3" } else { "2" })
+        .args(["urgency", "y", "2", "omarchy-exec-argv", "s", r#"["true"]"#]);
+    if let Some(buttons) = buttons {
+        command.args(["omarchy-actions", "s", buttons]);
+    }
+    command.arg("-1");
+    command
 }
 
 #[cfg(test)]
@@ -919,7 +977,7 @@ mod tests {
             ("accept", Outcome::Accepted),
             ("decline", Outcome::Declined),
         ] {
-            std::thread::scope(|scope| {
+            let token = std::thread::scope(|scope| {
                 let request = scope.spawn(|| {
                     prompt(
                         &backend,
@@ -953,12 +1011,77 @@ mod tests {
                 receive_answer::send(&requests, &token, answer).unwrap();
                 assert_eq!(request.join().unwrap(), expected);
                 assert!(receive_answer::send(&requests, &token, "accept").is_err());
+                token
             });
             let wire = std::fs::read_to_string(&args).unwrap();
-            assert!(!wire.contains("--app-name")); // default omarchy-action passes DND
-            assert!(wire.contains("--action\nDecline\n/installed/omdrop\nreceive-answer\n"));
-            assert!(wire.contains("--action\nAccept\n"));
+            let sent = wire
+                .split_once("\nomarchy-actions\ns\n")
+                .and_then(|(_, rest)| rest.lines().next())
+                .expect("buttons on the wire");
+            let button = |label: &str, answer: &str| serde_json::json!({"label": label, "argv": ["/installed/omdrop", "receive-answer", token, answer]});
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(sent).unwrap(),
+                serde_json::json!([button("Accept", "accept"), button("Decline", "decline")]),
+                "Accept first, so it is drawn on the left"
+            );
+            assert!(wire.contains("\nomarchy-action\n0\n"), "{wire}"); // passes DND
+            // A card click must not answer: it runs `true`, not the first button.
+            assert!(
+                wire.contains("\nomarchy-exec-argv\ns\n[\"true\"]\n"),
+                "{wire}"
+            );
             assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0);
+            std::fs::remove_file(&args).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unanswered_card_is_rewritten_as_ended_without_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let args = dir.path().join("args");
+        // The id goes out before the arguments are logged, so a logged call has printed its id.
+        helper(
+            &path,
+            &format!(
+                "printf 'u 7\\n'; printf '%s\\n' \"$@\" END >> '{}'",
+                args.display()
+            ),
+        );
+        let backend = Backend::Omarchy {
+            program: path,
+            answer_command: PathBuf::from("/installed/omdrop"),
+        };
+        let requests = dir.path().join("requests");
+        for (cancelled, outcome, summary) in [
+            (false, Outcome::TimedOut, "AirDrop request timed out"),
+            (
+                true,
+                Outcome::SenderGone,
+                "AirDrop request cancelled by the sender",
+            ),
+        ] {
+            // The sender leaves only once the card is up.
+            let watched = || cancelled && args.exists();
+            assert_eq!(
+                prompt(
+                    &backend,
+                    "From test",
+                    Duration::from_millis(300),
+                    &watched,
+                    &requests
+                ),
+                outcome
+            );
+            let wire = std::fs::read_to_string(&args).unwrap();
+            let calls: Vec<&str> = wire.split("\nEND\n").filter(|c| !c.is_empty()).collect();
+            assert_eq!(calls.len(), 2, "{wire}");
+            let rewrite = calls[1];
+            assert!(
+                rewrite.contains(&format!("\nomarchy-action\n7\n\n{summary}\nFrom test\n")),
+                "{rewrite}"
+            );
+            assert!(!rewrite.contains("omarchy-actions"), "{rewrite}");
             std::fs::remove_file(&args).unwrap();
         }
     }

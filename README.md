@@ -98,9 +98,10 @@ A shared link arrives as a `.url` or `.webloc` file. Clicking its notification, 
 
 Turn on **Ask to receive** in **Settings**, or run `omdrop receive-mode ask`. Each transfer then plays a chime and shows a notification with **Accept** and **Decline**, and nothing is saved until you accept. `omdrop receive-mode auto` turns it off again, and `omdrop receive-mode` shows which is in use. Off is the default: transfers are accepted without asking, and the same chime plays once a transfer's files are saved.
 
-- **Declining is the default.** Decline, closing the notification, clicking its body, not answering within 30 seconds, and a notification that can't be shown all refuse the transfer. The receiver's log says which: `journalctl --user -u airdrop-receiver`.
+- **Only the Accept button accepts.** Decline, closing the notification, clicking its body, not answering within 60 seconds, and a notification that can't be shown all refuse the transfer. The receiver's log says which: `journalctl --user -u airdrop-receiver`.
+- **An unanswered notification stays, marked as ended.** On Omarchy, a request that timed out or that the sender cancelled stays on screen with its buttons removed, so you can see what you missed.
 - **The notification shows what the sender claims.** The device name, file names, count, and size come from the sending device and aren't checked against what it uploads. A link transfer shows the links' hosts.
-- **One question at a time.** While a notification is waiting, other senders are refused. If the sender cancels, the notification closes.
+- **One question at a time.** While a notification is waiting, other senders are refused.
 - **Contacts Only still applies first.** A sender it refuses is never asked about.
 - **The change applies at once,** including to a transfer accepted automatically just before you turned it on.
 - Transfers that mix files and links are refused while it's on.
