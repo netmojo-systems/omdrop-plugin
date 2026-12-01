@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+[ "${1-}" = --json ] && [ "$#" -eq 1 ] || exit 2
+hardware=false
+for device in /sys/bus/pci/devices/*; do
+    [ -r "$device/vendor" ] && [ -r "$device/device" ] || continue
+    if [ "$(cat "$device/vendor")" = 0x14e4 ] && [ "$(cat "$device/device")" = 0x4464 ]; then
+        hardware=true
+        break
+    fi
+done
+
+missing='[]'
+if [ ! -x /usr/lib/omdrop-kait2en/t2drop ]; then
+    missing='[{"id":"radio","say":"The KaiT2en radio program is missing."}]'
+fi
+
+printf '{"backend":"kait2en","version":"0.1.0","contract":"0.10.0","hooks":1,"hardware":%s,"missing":%s}\n' "$hardware" "$missing"

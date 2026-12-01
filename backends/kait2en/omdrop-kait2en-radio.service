@@ -1,0 +1,8 @@
+[Unit]
+Description=KaiT2en AWDL radio for Omdrop
+Conflicts=t2-drop.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/omdrop-kait2en/t2drop awdl-only --host %H-awdl --advertise-port 8771 --advertise-flags 137
+TimeoutStopSec=12
