@@ -100,7 +100,7 @@ With omdrop-core, **Open links** in **Settings** (or `omdrop open-links always|n
 - **Contacts:** links from your known senders. Omdrop checks the sender's Apple-signed record, as for Contacts Only, even while you're visible to Everyone.
 - **Always:** every link. While you're visible to Everyone, anyone nearby can then open a web page on this computer.
 
-With **Ask to receive** on, a link opens only after you accept it.
+With **Ask to receive** on, a link opens only after you accept it. At most 15 links open in any minute; any more are saved, and their notifications open them.
 
 ### Ask before receiving (omdrop-core)
 
