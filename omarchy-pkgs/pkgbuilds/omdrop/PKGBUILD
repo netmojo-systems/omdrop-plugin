@@ -40,7 +40,8 @@ conflicts=('omdrop-core')
 options=('!lto' '!debug')
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+# Filled in after the tag is pushed: the tagged commit cannot carry its own archive's hash.
+sha256sums=('5566d1e4b9c9195830eca3d299f41afdd77b255dcd51514eed33df94e5433e2b')
 
 _src() { printf '%s/omdrop-plugin-%s' "${srcdir}" "${pkgver}"; }
 _target() { rustc -vV | sed -n 's/^host: //p'; }
