@@ -110,8 +110,8 @@ version_ge() {
 # omdrop-owl from 0.4.0. Without them this script and the Python programs run.
 # Hooks are enough for a core that is already installed to run, and
 # core_supported decides where it is offered and installed: omdrop-awdl, and
-# any other backend with its hooks. The check is one file test. OMDROP_HOOKS
-# moves it for tests.
+# any other backend whose probe reports "hooks": 1, as core's own check does.
+# OMDROP_HOOKS moves the hooks for tests.
 CORE_MIN=0.1.18
 CORE_TOO_OLD=
 CORE_NO_HOOKS=
@@ -1537,7 +1537,7 @@ core_wanted() {
 # it can drive. A backend without hooks would hand core no commands, so core is
 # not offered beside it.
 core_backend_ok() {
-  [[ "$(probe_field backend)" == awdl || -x "$OMDROP_HOOKS/probe" ]]
+  [[ "$(probe_field backend)" == awdl || "$(probe_field hooks)" == 1 ]]
 }
 core_supported() {
   if radio_probe; then
