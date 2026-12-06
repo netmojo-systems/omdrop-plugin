@@ -1532,17 +1532,12 @@ core_wanted() {
   printf '%s-%s' "$ver" "$rel"
 }
 
-# Offered where the backend runs core: Apple's Broadcom Wi-Fi, with
-# omdrop-awdl's helper or its hooks, and omdrop-owl from 0.4.0, which ships
-# core's hooks (Owly, issue #73). Only on hardware the backend says it can
-# drive. An omdrop-owl without hooks would hand core no commands, so core is
+# Offered where the backend runs core: Apple's Broadcom Wi-Fi (omdrop-awdl),
+# or any other backend that installs core's hooks, on hardware the backend says
+# it can drive. A backend without hooks would hand core no commands, so core is
 # not offered beside it.
 core_backend_ok() {
-  case "$(probe_field backend)" in
-    awdl) return 0 ;;
-    owl) [[ -x "$OMDROP_HOOKS/probe" ]] ;;
-    *) return 1 ;;
-  esac
+  [[ "$(probe_field backend)" == awdl || -x "$OMDROP_HOOKS/probe" ]]
 }
 core_supported() {
   if radio_probe; then

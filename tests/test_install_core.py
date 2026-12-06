@@ -126,10 +126,11 @@ exit 0
     # --- doctor ---------------------------------------------------------------
 
     def test_core_is_offered_where_the_backend_runs_it_and_never_blocks(self):
-        for backend in (None, "awdl", "owl"):
+        for backend in (None, "awdl", "owl", "kait2en"):
             with self.subTest(backend=backend):
-                if backend == "owl":
+                if backend in ("owl", "kait2en"):
                     self.owl_with_hooks()
+                    self.backend(backend)
                 else:
                     self.backend(backend)
                 doctor = self.doctor()
