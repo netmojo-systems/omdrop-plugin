@@ -580,16 +580,15 @@ fn core_wanted(plugin: &Path) -> Option<String> {
     Some(format!("{}-{}", field("pkgver=")?, field("pkgrel=")?))
 }
 
-/// Where `omdrop install-core` installs: Apple's Broadcom Wi-Fi, with
-/// omdrop-awdl's helper or its hooks, and omdrop-owl, on hardware the backend
-/// says it can drive. Core runs here only beside a backend's hooks, so an
-/// omdrop-owl without them (before 0.4.0) never gets this far.
+/// Where `omdrop install-core` installs: Apple's Broadcom Wi-Fi (omdrop-awdl),
+/// or any backend whose probe reports contract v1 hooks, on hardware the
+/// backend says it can drive.
 fn core_supported() -> bool {
     match radio_probe() {
         Probe::None => apple_broadcom_wifi(),
         Probe::Answer(_) => {
-            let backend = probe_field("backend");
-            (backend == "awdl" || backend == "owl") && probe_field("hardware") != "false"
+            (probe_field("backend") == "awdl" || probe_field("hooks") == "1")
+                && probe_field("hardware") != "false"
         }
         _ => false,
     }

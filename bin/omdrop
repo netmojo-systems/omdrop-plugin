@@ -70,9 +70,8 @@ version_ge() {
 # applies CORE_MIN and OMDROP_IMPLEMENTATION before core runs. When a core
 # this plugin can use is installed, every command goes to it, and
 # `exec -a "$0"` lets core find this plugin through the path we were run as.
-# Core moves to /usr/bin/omdrop only once it is offered on every backend that
-# ships its hooks (omdrop-owl is not yet) and cores older than this hand-off
-# are gone.
+# Core moves to /usr/bin/omdrop only once cores older than this hand-off are
+# gone.
 # OMDROP_IMPLEMENTATION picks the stack: python keeps this script and the
 # Python programs; rust requires a usable core; unset uses core when a usable
 # one is installed. Anything else is refused, so a typo cannot quietly pick a
@@ -110,8 +109,9 @@ version_ge() {
 # docs/backend-contract.md): omdrop-awdl from 0.10.0 does, and so does
 # omdrop-owl from 0.4.0. Without them this script and the Python programs run.
 # Hooks are enough for a core that is already installed to run, and
-# core_supported decides where it is offered: omdrop-awdl, and omdrop-owl with
-# its hooks. The check is one file test. OMDROP_HOOKS moves it for tests.
+# core_supported decides where it is offered and installed: omdrop-awdl, and
+# any other backend whose probe reports "hooks": 1, as core's own check does.
+# OMDROP_HOOKS moves the hooks for tests.
 CORE_MIN=0.1.18
 CORE_TOO_OLD=
 CORE_NO_HOOKS=
@@ -1532,17 +1532,12 @@ core_wanted() {
   printf '%s-%s' "$ver" "$rel"
 }
 
-# Offered where the backend runs core: Apple's Broadcom Wi-Fi, with
-# omdrop-awdl's helper or its hooks, and omdrop-owl from 0.4.0, which ships
-# core's hooks (Owly, issue #73). Only on hardware the backend says it can
-# drive. An omdrop-owl without hooks would hand core no commands, so core is
+# Offered where the backend runs core: Apple's Broadcom Wi-Fi (omdrop-awdl),
+# or any other backend that installs core's hooks, on hardware the backend says
+# it can drive. A backend without hooks would hand core no commands, so core is
 # not offered beside it.
 core_backend_ok() {
-  case "$(probe_field backend)" in
-    awdl) return 0 ;;
-    owl) [[ -x "$OMDROP_HOOKS/probe" ]] ;;
-    *) return 1 ;;
-  esac
+  [[ "$(probe_field backend)" == awdl || "$(probe_field hooks)" == 1 ]]
 }
 core_supported() {
   if radio_probe; then
@@ -1622,11 +1617,10 @@ cmd_install_core() {
     || die "This copy of the plugin has no core/ to build omdrop-core from."
   if radio_probe; then
     radio_probe_hung && die "$(radio_probe_hung_say)"
-    if [[ "$(probe_field backend)" == owl ]]; then
-      [[ -x "$OMDROP_HOOKS/probe" ]] \
-        || die "This omdrop-owl has no hooks for omdrop-core, so omdrop-core would get no commands. Update the omdrop-owl package to 0.4.0 or later first."
-    elif [[ "$(probe_field backend)" != awdl ]]; then
-      die "omdrop-core has not been tested with the $(probe_field backend) radio backend yet. Until it has, it is installed only with omdrop-awdl and omdrop-owl."
+    if ! core_backend_ok; then
+      [[ "$(probe_field backend)" == owl ]] \
+        && die "This omdrop-owl has no hooks for omdrop-core, so omdrop-core would get no commands. Update the omdrop-owl package to 0.4.0 or later first."
+      die "The $(probe_field backend) radio backend has no hooks for omdrop-core, so omdrop-core would get no commands and is not installed here."
     fi
     [[ "$(probe_field hardware)" != false ]] \
       || die "This computer's Wi-Fi is not one the installed radio backend ($(probe_field backend)) can drive, so omdrop-core is not installed here."

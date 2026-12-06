@@ -25,13 +25,17 @@ def core_wanted():
     return f"{ver}-{rel}"
 
 
-def probe_helper(backend, hardware=True):
+def probe_helper(backend, hardware=True, hooks=False):
     """An omdrop-discoverable: omdrop-awdl 0.9.x's (no probe) for None, else
-    one whose probe names BACKEND, reports HARDWARE, and nothing missing."""
+    one whose probe names BACKEND, reports HARDWARE, contract v1 hooks if
+    HOOKS, and nothing missing."""
     if backend is None:
         return '#!/bin/sh\necho "usage: omdrop-discoverable start|stop|status" >&2\nexit 2\n'
-    answer = json.dumps({"backend": backend, "version": "1.0.0", "contract": "0.7.0",
-                         "hardware": hardware, "missing": []})
+    probe = {"backend": backend, "version": "1.0.0", "contract": "0.7.0",
+             "hardware": hardware, "missing": []}
+    if hooks:
+        probe["hooks"] = 1
+    answer = json.dumps(probe)
     return f"#!/bin/sh\n[ \"$1\" = probe ] || exit 2\ncat <<'EOF'\n{answer}\nEOF\n"
 
 
@@ -92,8 +96,8 @@ exit 0
         path.write_text(body)
         path.chmod(0o755)
 
-    def backend(self, name, hardware=True):
-        self.command("omdrop-discoverable", probe_helper(name, hardware))
+    def backend(self, name, hardware=True, hooks=False):
+        self.command("omdrop-discoverable", probe_helper(name, hardware, hooks))
 
     def no_broadcom(self):
         (self.broadcom / "vendor").write_text("0x8086\n")
@@ -102,9 +106,10 @@ exit 0
         # Broadcom Wi-Fi, but no Apple Silicon device tree.
         self.devicetree.unlink()
 
-    def owl_with_hooks(self):
-        # omdrop-owl 0.4.0 and later: core's hooks beside its helper.
-        self.backend("owl")
+    def backend_with_hooks(self, name="owl"):
+        # A backend that ships core's hooks beside its helper, as omdrop-owl
+        # does from 0.4.0.
+        self.backend(name, hooks=True)
         radio = Path(self.tmp.name) / "radio"
         radio.mkdir(exist_ok=True)
         (radio / "probe").write_text("#!/bin/sh\nexit 0\n")
@@ -126,10 +131,10 @@ exit 0
     # --- doctor ---------------------------------------------------------------
 
     def test_core_is_offered_where_the_backend_runs_it_and_never_blocks(self):
-        for backend in (None, "awdl", "owl"):
+        for backend in (None, "awdl", "owl", "kait2en"):
             with self.subTest(backend=backend):
-                if backend == "owl":
-                    self.owl_with_hooks()
+                if backend in ("owl", "kait2en"):
+                    self.backend_with_hooks(backend)
                 else:
                     self.backend(backend)
                 doctor = self.doctor()
@@ -147,9 +152,13 @@ exit 0
         # omdrop-owl before 0.4.0 has no hooks, so core would get no commands.
         self.backend("owl")
         self.assertEqual(self.doctor()["offers"], [])
-        self.owl_with_hooks()
-        self.backend("owl", hardware=False)
+        self.backend_with_hooks()
+        self.backend("owl", hardware=False, hooks=True)
         self.assertEqual(self.doctor()["offers"], [])
+        # Core's check: hook files whose probe doesn't report "hooks": 1.
+        self.backend("kait2en")
+        self.assertEqual(self.doctor()["offers"], [])
+        self.assertNotEqual(self.install()[0], 0)
         self.backend("awdl", hardware=False)
         self.assertEqual(self.doctor()["offers"], [])
         self.backend(None)
@@ -272,12 +281,22 @@ exit 0
         self.assertIn(f"BUILDDIR={cache}/build PKGDEST={cache} ", builds[0])
         self.assertNotIn("pacman -S", out)
 
-    def test_it_builds_core_beside_omdrop_owls_hooks(self):
-        self.owl_with_hooks()
+    def test_it_builds_core_beside_a_backends_hooks(self):
+        for backend in ("owl", "kait2en"):
+            with self.subTest(backend=backend):
+                self.backend_with_hooks(backend)
+                self.no_broadcom()
+                code, out = self.install()
+                self.assertEqual(code, 0, out)
+                self.assertEqual(len(re.findall(r"^.*\bmakepkg\b.*$", out, re.M)), 1, out)
+
+    def test_an_older_install_beside_a_backends_hooks_is_updated(self):
+        self.backend_with_hooks("kait2en")
         self.no_broadcom()
+        self.env["CORE_INSTALLED"] = "0.0.1-1"
         code, out = self.install()
         self.assertEqual(code, 0, out)
-        self.assertEqual(len(re.findall(r"^.*\bmakepkg\b.*$", out, re.M)), 1, out)
+        self.assertIn("makepkg", out)
 
     def test_a_repository_with_this_version_or_newer_is_used_instead(self):
         for repo in (core_wanted(), "99.0.0-1"):
@@ -351,10 +370,10 @@ exit 0
         self.assertNotIn("makepkg", out)
 
     def test_it_refuses_where_core_is_untested(self):
-        for setup in ("owl", "awdl-no-hardware", "no-broadcom", "intel-mac"):
+        for setup in ("owl", "kait2en", "awdl-no-hardware", "no-broadcom", "intel-mac"):
             with self.subTest(setup=setup):
-                if setup == "owl":
-                    self.backend("owl")
+                if setup in ("owl", "kait2en"):
+                    self.backend(setup)
                 elif setup == "awdl-no-hardware":
                     self.backend("awdl", hardware=False)
                 elif setup == "no-broadcom":

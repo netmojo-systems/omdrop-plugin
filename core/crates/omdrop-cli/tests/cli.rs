@@ -2737,7 +2737,12 @@ fn awdl() -> serde_json::Value {
 
 #[test]
 fn an_installed_core_older_than_the_plugins_is_offered_an_update() {
-    for backend in [awdl(), owl(serde_json::json!([]))] {
+    let mut owl_hooks = owl(serde_json::json!([]));
+    owl_hooks["hooks"] = serde_json::json!(1);
+    let kait2en = serde_json::json!({
+        "backend": "kait2en", "version": "0.1.0", "hooks": 1, "hardware": true, "missing": [],
+    });
+    for backend in [awdl(), owl_hooks, kait2en] {
         let r = Radio::new();
         r.helper(&backend_helper(Some(backend.clone())));
         with_core(&r, "0.1.0-1");
