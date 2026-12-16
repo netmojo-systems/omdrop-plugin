@@ -19,21 +19,10 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runs_on: ubuntu-latest
-            # archlinux:latest (linux/amd64)
-            container: archlinux@sha256:02487d5634a88ef78f93874fa4008dfd60c20cd785cb7dccb0757b130cf49662
-          - arch: aarch64
-            runs_on: ubuntu-24.04-arm
-            # menci/archlinuxarm:latest (linux/arm64)
-            container: menci/archlinuxarm@sha256:fd7aa52a2893f157618450c9c7856970a6634b75011f3835b0301e2dc1109628
-    runs-on: ${{ matrix.runs_on }}
-    container: ${{ matrix.container }}
+  build-x86_64:
+    runs-on: ubuntu-latest
+    # Official Arch Linux image on Quay (linux/amd64), pinned by digest.
+    container: quay.io/archlinux/archlinux@sha256:2ca52160eacd07ec41ef32f78b19680d32b21e3a04790e1be3b7de53bc461930
     steps:
       - name: Install build and runtime dependencies
         run: >-
@@ -47,11 +36,11 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
           fetch-depth: 0
 
-      - name: Build unified omdrop package
+      - name: Build unified omdrop package (x86_64)
         env:
           EVENT: ${{ github.event_name }}
           TAG: ${{ inputs.tag || github.ref_name }}
-          ARCH: ${{ matrix.arch }}
+          ARCH: x86_64
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -96,7 +85,119 @@ jobs:
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: omdrop-pkg-${{ matrix.arch }}
+          name: omdrop-pkg-x86_64
+          path: |
+            /tmp/out/omdrop-*.pkg.tar.zst
+            /tmp/out/omdrop-*.pkg.tar.zst.sha256
+          if-no-files-found: error
+
+  build-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
+          fetch-depth: 0
+
+      - name: Prepare verified source archive and official Arch Linux ARM image
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          archive_ref="HEAD"
+          if [ "${EVENT}" != "pull_request" ]; then
+            git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || {
+              echo "error: ${TAG} is not a git tag" >&2
+              exit 1
+            }
+            archive_ref="refs/tags/${TAG}"
+          fi
+
+          mkdir -p /tmp/pkgbuild /tmp/out
+          cp omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD omarchy-pkgs/pkgbuilds/omdrop/omdrop.install /tmp/pkgbuild/
+
+          pkgver=$(sed -n 's/^pkgver=//p' /tmp/pkgbuild/PKGBUILD)
+          if [ "${EVENT}" != "pull_request" ] && [ "${TAG}" != "v${pkgver}" ]; then
+            echo "error: tag ${TAG} does not match PKGBUILD pkgver v${pkgver}" >&2
+            exit 1
+          fi
+
+          git archive --format=tar.gz --prefix="omdrop-plugin-${pkgver}/" "${archive_ref}" \
+            > "/tmp/pkgbuild/omdrop-${pkgver}.tar.gz"
+          tar_sha=$(sha256sum "/tmp/pkgbuild/omdrop-${pkgver}.tar.gz" | awk '{print $1}')
+          sed -i "s/^sha256sums=.*/sha256sums=('${tar_sha}')/" /tmp/pkgbuild/PKGBUILD
+
+          # Download official Arch Linux ARM rootfs + detached signature over HTTPS
+          # and verify against the pinned Arch Linux ARM Build System GPG key.
+          rootfs=/tmp/ArchLinuxARM-aarch64-latest.tar.gz
+          sig=/tmp/ArchLinuxARM-aarch64-latest.tar.gz.sig
+          fetched=0
+          for mirror in https://fl.us.mirror.archlinuxarm.org https://ca.us.mirror.archlinuxarm.org; do
+            if curl -fsSL "${mirror}/os/ArchLinuxARM-aarch64-latest.tar.gz" -o "$rootfs" \
+               && curl -fsSL "${mirror}/os/ArchLinuxARM-aarch64-latest.tar.gz.sig" -o "$sig"; then
+              fetched=1
+              break
+            fi
+          done
+          test "$fetched" -eq 1 || { echo "error: failed to fetch official Arch Linux ARM rootfs" >&2; exit 1; }
+
+          gpg_home=$(mktemp -d)
+          trap 'rm -rf "$gpg_home"' EXIT
+          chmod 700 "$gpg_home"
+          # Arch Linux ARM Build System <builder@archlinuxarm.org>
+          expected_fpr="68B3537F39A313B3E574D06777193F152BDBE6A6"
+          gpg --homedir "$gpg_home" --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "$expected_fpr"
+          status=$(gpg --homedir "$gpg_home" --batch --status-fd 1 --verify "$sig" "$rootfs")
+          printf '%s\n' "$status" | grep -q "VALIDSIG ${expected_fpr} " || {
+            echo "error: Arch Linux ARM rootfs GPG verification failed" >&2
+            printf '%s\n' "$status" >&2
+            exit 1
+          }
+
+          docker import "$rootfs" archlinuxarm-verified:local
+          rm -f "$rootfs" "$sig"
+
+      - name: Build unified omdrop package (aarch64)
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v /tmp/pkgbuild:/pkgbuild \
+            -v /tmp/out:/out \
+            archlinuxarm-verified:local \
+            /bin/bash -ceu '
+              if [ ! -s /etc/resolv.conf ]; then
+                rm -f /etc/resolv.conf
+                printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
+              fi
+              pacman-key --init
+              pacman-key --populate archlinuxarm
+              pacman --disable-sandbox -Syu --noconfirm --needed \
+                --ignore "linux-aarch64,linux-firmware*" \
+                base-devel git rust openssl polkit systemd iproute2 \
+                bash python python-libarchive-c keyutils dbus
+
+              useradd --create-home builder
+              chown -R builder:builder /pkgbuild /out
+              su builder -c "cd /pkgbuild && PKGDEST=/out makepkg --cleanbuild --force"
+
+              cd /out
+              pkg=$(ls omdrop-*.pkg.tar.zst | head -n 1)
+              test -n "$pkg"
+              bsdtar -xOf "$pkg" .PKGINFO | grep -qx "arch = aarch64" || {
+                echo "error: built package ${pkg} does not match expected arch aarch64" >&2
+                bsdtar -xOf "$pkg" .PKGINFO | grep "^arch =" >&2 || true
+                exit 1
+              }
+              sha256sum "$pkg" > "${pkg}.sha256"
+              ls -la
+            '
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omdrop-pkg-aarch64
           path: |
             /tmp/out/omdrop-*.pkg.tar.zst
             /tmp/out/omdrop-*.pkg.tar.zst.sha256
@@ -104,7 +205,7 @@ jobs:
 
   publish:
     if: github.event_name != 'pull_request'
-    needs: build
+    needs: [build-x86_64, build-aarch64]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     # Omarchy is Arch: bin/omdrop needs pacman's vercmp, and the receiver needs
     # python-libarchive-c.
-    container: archlinux:latest
+    container: quay.io/archlinux/archlinux:latest
     steps:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed git python openssl python-libarchive-c
