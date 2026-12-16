@@ -1,5 +1,5 @@
-//! `identity.py`'s argparse command line: the same subcommands, options,
-//! help texts, error messages and exit status 2 on a usage error.
+//! Arguments for the identity child. Report the public CLI spelling when
+//! the parent forwards arguments, and exit 2 on usage errors.
 
 /// A parsed command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,10 +42,11 @@ pub(crate) enum Parse {
 
 pub(crate) const DEFAULT_TITLE: &str = "Omdrop AirDrop identity";
 
+const PROG: &str = "omdrop __identity";
 const CHOICES: &str = "{begin,window,stop-begin,stop-end,lock,unlock,status,import,use,1password-off,ensure-self-signed}";
 
 fn top_usage() -> String {
-    format!("usage: identity.py [-h]\n                   {CHOICES} ...\n")
+    format!("usage: {PROG} [-h]\n                         {CHOICES} ...\n")
 }
 
 fn top_help() -> String {
@@ -71,6 +72,22 @@ struct Spec {
     help: &'static str,
 }
 
+impl Spec {
+    fn program(&self) -> String {
+        let parent = match self.name {
+            "status" => "omdrop identity",
+            "import" | "use" => "omdrop identity 1password",
+            _ => PROG,
+        };
+        format!("{parent} {}", self.name)
+    }
+
+    fn error(&self, message: &str) -> Parse {
+        let prog = self.program();
+        error(&format!("usage: {prog} {}\n", self.usage), &prog, message)
+    }
+}
+
 const fn opt(long: &'static str, value: bool, required: bool) -> Opt {
     Opt {
         long,
@@ -86,77 +103,77 @@ const SPECS: &[Spec] = &[
         name: "begin",
         opts: &[opt("--name", true, true)],
         positional: None,
-        usage: "usage: identity.py begin [-h] --name NAME\n",
+        usage: "[-h] --name NAME",
         help: "options:\n  -h, --help   show this help message and exit\n  --name NAME\n",
     },
     Spec {
         name: "window",
         opts: &[opt("--seq", true, true)],
         positional: None,
-        usage: "usage: identity.py window [-h] --seq SEQ\n",
+        usage: "[-h] --seq SEQ",
         help: "options:\n  -h, --help  show this help message and exit\n  --seq SEQ\n",
     },
     Spec {
         name: "stop-begin",
         opts: &[],
         positional: None,
-        usage: "usage: identity.py stop-begin [-h]\n",
+        usage: "[-h]",
         help: HELP_ONLY,
     },
     Spec {
         name: "stop-end",
         opts: &[],
         positional: None,
-        usage: "usage: identity.py stop-end [-h]\n",
+        usage: "[-h]",
         help: HELP_ONLY,
     },
     Spec {
         name: "lock",
         opts: &[],
         positional: None,
-        usage: "usage: identity.py lock [-h]\n",
+        usage: "[-h]",
         help: HELP_ONLY,
     },
     Spec {
         name: "unlock",
         opts: &[],
         positional: None,
-        usage: "usage: identity.py unlock [-h]\n",
+        usage: "[-h]",
         help: HELP_ONLY,
     },
     Spec {
         name: "status",
         opts: &[opt("--json", false, false)],
         positional: None,
-        usage: "usage: identity.py status [-h] [--json]\n",
+        usage: "[-h] [--json]",
         help: "options:\n  -h, --help  show this help message and exit\n  --json\n",
     },
     Spec {
         name: "import",
         opts: &[opt("--vault", true, false), opt("--title", true, false)],
         positional: None,
-        usage: "usage: identity.py import [-h] [--vault VAULT] [--title TITLE]\n",
+        usage: "[-h] [--vault VAULT] [--title TITLE]",
         help: "options:\n  -h, --help     show this help message and exit\n  --vault VAULT\n  --title TITLE\n",
     },
     Spec {
         name: "use",
         opts: &[opt("--vault", true, false), opt("--account", true, false)],
         positional: Some("item"),
-        usage: "usage: identity.py use [-h] [--vault VAULT] [--account ACCOUNT] item\n",
+        usage: "[-h] [--vault VAULT] [--account ACCOUNT] item",
         help: "positional arguments:\n  item\n\noptions:\n  -h, --help         show this help message and exit\n  --vault VAULT\n  --account ACCOUNT\n",
     },
     Spec {
         name: "1password-off",
         opts: &[],
         positional: None,
-        usage: "usage: identity.py 1password-off [-h]\n",
+        usage: "[-h]",
         help: HELP_ONLY,
     },
     Spec {
         name: "ensure-self-signed",
         opts: &[opt("--name", true, true)],
         positional: None,
-        usage: "usage: identity.py ensure-self-signed [-h] --name NAME\n",
+        usage: "[-h] --name NAME",
         help: "options:\n  -h, --help   show this help message and exit\n  --name NAME\n",
     },
 ];
@@ -252,7 +269,7 @@ fn py_int(text: &str) -> Option<Option<i128>> {
     )
 }
 
-/// Parse `identity.py`'s argv (without the program name).
+/// Parse the arguments after `omdrop __identity`.
 pub(crate) fn parse(args: &[String]) -> Parse {
     let top_names = ["-h", "--help"];
     let mut extras: Vec<String> = Vec::new();
@@ -284,7 +301,7 @@ pub(crate) fn parse(args: &[String]) -> Parse {
     let Some(cmd) = cmd else {
         return error(
             &top_usage(),
-            "identity.py",
+            PROG,
             "the following arguments are required: cmd",
         );
     };
@@ -292,14 +309,13 @@ pub(crate) fn parse(args: &[String]) -> Parse {
         let choices: Vec<String> = SPECS.iter().map(|s| format!("'{}'", s.name)).collect();
         return error(
             &top_usage(),
-            "identity.py",
+            PROG,
             &format!(
                 "argument cmd: invalid choice: '{cmd}' (choose from {})",
                 choices.join(", ")
             ),
         );
     };
-    let prog = format!("identity.py {}", spec.name);
     let mut names: Vec<&str> = vec!["-h", "--help"];
     names.extend(spec.opts.iter().map(|o| o.long));
     let mut values: Vec<(&str, String)> = Vec::new();
@@ -329,17 +345,16 @@ pub(crate) fn parse(args: &[String]) -> Parse {
                 continue;
             }
             Match::Ambiguous(found) => {
-                return error(
-                    spec.usage,
-                    &prog,
-                    &format!("ambiguous option: {head} could match {}", found.join(", ")),
-                );
+                return spec.error(&format!(
+                    "ambiguous option: {head} could match {}",
+                    found.join(", ")
+                ));
             }
         };
         if name == "-h" || name == "--help" {
             return Parse::Exit {
                 code: 0,
-                out: format!("{}\n{}", spec.usage, spec.help),
+                out: format!("usage: {} {}\n\n{}", spec.program(), spec.usage, spec.help),
                 err: String::new(),
             };
         }
@@ -349,11 +364,7 @@ pub(crate) fn parse(args: &[String]) -> Parse {
         };
         if !o.value {
             if let Some(v) = inline {
-                return error(
-                    spec.usage,
-                    &prog,
-                    &format!("argument {name}: ignored explicit argument '{v}'"),
-                );
+                return spec.error(&format!("argument {name}: ignored explicit argument '{v}'"));
             }
             flags.push(name);
             continue;
@@ -366,11 +377,7 @@ pub(crate) fn parse(args: &[String]) -> Parse {
                     next.clone()
                 }
                 _ => {
-                    return error(
-                        spec.usage,
-                        &prog,
-                        &format!("argument {name}: expected one argument"),
-                    );
+                    return spec.error(&format!("argument {name}: expected one argument"));
                 }
             },
         };
@@ -378,11 +385,7 @@ pub(crate) fn parse(args: &[String]) -> Parse {
             match py_int(&value) {
                 Some(n) => seq = Some(n),
                 None => {
-                    return error(
-                        spec.usage,
-                        &prog,
-                        &format!("argument --seq: invalid int value: '{value}'"),
-                    );
+                    return spec.error(&format!("argument --seq: invalid int value: '{value}'"));
                 }
             }
         }
@@ -406,21 +409,13 @@ pub(crate) fn parse(args: &[String]) -> Parse {
         }
     }
     if !missing.is_empty() {
-        return error(
-            spec.usage,
-            &prog,
-            &format!(
-                "the following arguments are required: {}",
-                missing.join(", ")
-            ),
-        );
+        return spec.error(&format!(
+            "the following arguments are required: {}",
+            missing.join(", ")
+        ));
     }
     if !extras.is_empty() {
-        return error(
-            &top_usage(),
-            "identity.py",
-            &format!("unrecognized arguments: {}", extras.join(" ")),
-        );
+        return spec.error(&format!("unrecognized arguments: {}", extras.join(" ")));
     }
     // The last occurrence of an option wins, as in argparse.
     let get = |n: &str| {
@@ -479,7 +474,7 @@ mod tests {
         }
     }
 
-    const TOP: &str = "usage: identity.py [-h]\n                   {begin,window,stop-begin,stop-end,lock,unlock,status,import,use,1password-off,ensure-self-signed} ...\n";
+    const TOP: &str = "usage: omdrop __identity [-h]\n                         {begin,window,stop-begin,stop-end,lock,unlock,status,import,use,1password-off,ensure-self-signed} ...\n";
 
     #[test]
     fn commands_parse_like_argparse() {
@@ -533,56 +528,56 @@ mod tests {
     }
 
     #[test]
-    fn usage_errors_match_argparse_text_and_exit_2() {
+    fn usage_errors_name_the_command_and_exit_2() {
         assert_eq!(
             err(""),
-            format!("{TOP}identity.py: error: the following arguments are required: cmd\n")
+            format!("{TOP}omdrop __identity: error: the following arguments are required: cmd\n")
         );
         assert_eq!(
             err("--version"),
-            format!("{TOP}identity.py: error: the following arguments are required: cmd\n")
+            format!("{TOP}omdrop __identity: error: the following arguments are required: cmd\n")
         );
         assert_eq!(
             err("bogus"),
             format!(
-                "{TOP}identity.py: error: argument cmd: invalid choice: 'bogus' (choose from 'begin', 'window', 'stop-begin', 'stop-end', 'lock', 'unlock', 'status', 'import', 'use', '1password-off', 'ensure-self-signed')\n"
+                "{TOP}omdrop __identity: error: argument cmd: invalid choice: 'bogus' (choose from 'begin', 'window', 'stop-begin', 'stop-end', 'lock', 'unlock', 'status', 'import', 'use', '1password-off', 'ensure-self-signed')\n"
             )
         );
         assert_eq!(
             err("begin"),
-            "usage: identity.py begin [-h] --name NAME\nidentity.py begin: error: the following arguments are required: --name\n"
+            "usage: omdrop __identity begin [-h] --name NAME\nomdrop __identity begin: error: the following arguments are required: --name\n"
         );
         assert_eq!(
             err("window --seq x"),
-            "usage: identity.py window [-h] --seq SEQ\nidentity.py window: error: argument --seq: invalid int value: 'x'\n"
+            "usage: omdrop __identity window [-h] --seq SEQ\nomdrop __identity window: error: argument --seq: invalid int value: 'x'\n"
         );
         assert_eq!(
             err("window --seq=5x"),
-            "usage: identity.py window [-h] --seq SEQ\nidentity.py window: error: argument --seq: invalid int value: '5x'\n"
+            "usage: omdrop __identity window [-h] --seq SEQ\nomdrop __identity window: error: argument --seq: invalid int value: '5x'\n"
         );
         assert_eq!(
             err("status --json extra"),
-            format!("{TOP}identity.py: error: unrecognized arguments: extra\n")
+            "usage: omdrop identity status [-h] [--json]\nomdrop identity status: error: unrecognized arguments: extra\n"
         );
         assert_eq!(
             err("status --nope"),
-            format!("{TOP}identity.py: error: unrecognized arguments: --nope\n")
+            "usage: omdrop identity status [-h] [--json]\nomdrop identity status: error: unrecognized arguments: --nope\n"
         );
         assert_eq!(
             err("use a b"),
-            format!("{TOP}identity.py: error: unrecognized arguments: b\n")
+            "usage: omdrop identity 1password use [-h] [--vault VAULT] [--account ACCOUNT] item\nomdrop identity 1password use: error: unrecognized arguments: b\n"
         );
         assert_eq!(
             err("use"),
-            "usage: identity.py use [-h] [--vault VAULT] [--account ACCOUNT] item\nidentity.py use: error: the following arguments are required: item\n"
+            "usage: omdrop identity 1password use [-h] [--vault VAULT] [--account ACCOUNT] item\nomdrop identity 1password use: error: the following arguments are required: item\n"
         );
         assert_eq!(
             err("begin --name"),
-            "usage: identity.py begin [-h] --name NAME\nidentity.py begin: error: argument --name: expected one argument\n"
+            "usage: omdrop __identity begin [-h] --name NAME\nomdrop __identity begin: error: argument --name: expected one argument\n"
         );
         assert_eq!(
             err("import --vault"),
-            "usage: identity.py import [-h] [--vault VAULT] [--title TITLE]\nidentity.py import: error: argument --vault: expected one argument\n"
+            "usage: omdrop identity 1password import [-h] [--vault VAULT] [--title TITLE]\nomdrop identity 1password import: error: argument --vault: expected one argument\n"
         );
     }
 
@@ -600,15 +595,15 @@ mod tests {
         );
         assert_eq!(
             help("begin --name a --name b -h"),
-            "usage: identity.py begin [-h] --name NAME\n\noptions:\n  -h, --help   show this help message and exit\n  --name NAME\n"
+            "usage: omdrop __identity begin [-h] --name NAME\n\noptions:\n  -h, --help   show this help message and exit\n  --name NAME\n"
         );
         assert_eq!(
             help("use -h"),
-            "usage: identity.py use [-h] [--vault VAULT] [--account ACCOUNT] item\n\npositional arguments:\n  item\n\noptions:\n  -h, --help         show this help message and exit\n  --vault VAULT\n  --account ACCOUNT\n"
+            "usage: omdrop identity 1password use [-h] [--vault VAULT] [--account ACCOUNT] item\n\npositional arguments:\n  item\n\noptions:\n  -h, --help         show this help message and exit\n  --vault VAULT\n  --account ACCOUNT\n"
         );
         assert_eq!(
             help("lock --help"),
-            "usage: identity.py lock [-h]\n\noptions:\n  -h, --help  show this help message and exit\n"
+            "usage: omdrop __identity lock [-h]\n\noptions:\n  -h, --help  show this help message and exit\n"
         );
     }
 }

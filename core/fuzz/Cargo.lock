@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "omdrop-identity"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "libc",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "omdrop-proto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "flate2",
  "hex",

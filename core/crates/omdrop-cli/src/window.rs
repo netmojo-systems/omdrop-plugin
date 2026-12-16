@@ -20,11 +20,9 @@ use crate::proc::{
     trap_signals, untrap_signals,
 };
 use crate::status::{have_unit, receiving};
-use crate::util::{die, glob_match, home, is_executable, lexists};
+use crate::util::{die, home, is_executable, lexists};
 
-/// First use installs what `setup` would. The panel's switch is the first
-/// thing most people press, and "Run: omdrop setup" named a command that
-/// only `setup` itself puts on PATH (issue 12).
+/// The panel's switch can be the first use, before anyone has run `setup`.
 pub fn require_unit() {
     if have_unit() {
         return;
@@ -60,11 +58,8 @@ pub fn cancel_window() {
     );
 }
 
-/// A duration as whole seconds, or `None` when it is not one. The check is
-/// the bash's, `^[0-9]+(s|sec|m|min|h|hour|d|day)?$`, and a bare number
-/// means MINUTES: systemd reads it as seconds, so `on 3` opened a
-/// three-second window that was over before anyone read the line saying so.
-/// Returns the span as systemd should be given it, and its seconds.
+/// Return the duration for systemd and its length in seconds. A bare number
+/// means minutes to Omdrop but seconds to systemd, so make the unit explicit.
 pub fn parse_duration(dur: &str) -> Result<(String, u64), String> {
     let split = dur.find(|c: char| !c.is_ascii_digit()).unwrap_or(dur.len());
     let (digits, unit) = dur.split_at(split);
@@ -316,9 +311,8 @@ pub fn cmd_on(args: &[String]) -> i32 {
             err
         })
     };
-    // A start cancelled while the radio comes up, or at any step after, is
-    // undone like a failed one before saying "Cancelled.": the bash died
-    // there and left the receiver up with no window (deliberately different).
+    // Undo a cancelled start like a failed one, so the receiver never stays
+    // up without a window.
     let undo_and_cancel = |receiver_up: bool| -> ! {
         cancel_window();
         if receiver_up {
@@ -871,47 +865,22 @@ pub fn cmd_toggle(args: &[String]) -> i32 {
     }
 }
 
-/// The receiver's unit, from the plugin's template: `@PLUGIN_DIR@` filled
-/// in, and the core receiver in ExecStart when it is installed. The options
-/// stay the template's, which are airdrop-serve.py's. In ExecStart a word
-/// holding the plugin directory is quoted as one word; elsewhere only `%` is
-/// escaped, so systemd does not read it as a specifier. `None` when a path
-/// holds a line break, which would add lines of its own to the unit.
-pub fn render_unit(template: &str, plugin: &Path, receiver: Option<&Path>) -> Option<String> {
-    const PLACEHOLDER: &str = "@PLUGIN_DIR@";
-    let plugin_s = plugin.to_string_lossy();
-    if plugin_s.chars().any(char::is_control) {
+/// ExecStart needs a single quoted word. The plugin directory occurs in
+/// non-command settings, where only systemd's `%` specifiers need escaping.
+fn render_unit(template: &str, plugin: &Path, receiver: &Path) -> Option<String> {
+    let plugin = plugin.to_str()?;
+    if plugin.chars().any(char::is_control) {
         return None;
     }
-    let marker = format!("{PLACEHOLDER}/bin/airdrop-serve.py");
-    let mut lines = Vec::new();
-    for line in template.split('\n') {
-        let rendered = match line.strip_prefix("ExecStart=") {
-            Some(cmd) => match (receiver, cmd.find(&marker)) {
-                (Some(rx), Some(at)) => format!(
-                    "ExecStart={}{}",
-                    systemd_quote(&rx.to_string_lossy())?,
-                    &cmd[at + marker.len()..]
-                ),
-                _ => {
-                    let words: Option<Vec<String>> = cmd
-                        .split(' ')
-                        .map(|w| {
-                            if w.contains(PLACEHOLDER) {
-                                systemd_quote(&w.replace(PLACEHOLDER, &plugin_s))
-                            } else {
-                                Some(w.to_string())
-                            }
-                        })
-                        .collect();
-                    format!("ExecStart={}", words?.join(" "))
-                }
-            },
-            None => line.replace(PLACEHOLDER, &plugin_s.replace('%', "%%")),
-        };
-        lines.push(rendered);
-    }
-    Some(lines.join("\n"))
+    let receiver = systemd_quote(receiver.to_str()?)?;
+    let plugin = plugin.replace('%', "%%");
+    // Substitute only in the template, never in either path.
+    let (before, after) = template.split_once("ExecStart=@RECEIVER@")?;
+    Some(format!(
+        "{}ExecStart={receiver}{}",
+        before.replace("@PLUGIN_DIR@", &plugin),
+        after.replace("@PLUGIN_DIR@", &plugin)
+    ))
 }
 
 /// A path as one systemd word, for ExecStart= and ReadWritePaths=: `%` and
@@ -942,28 +911,12 @@ pub fn unit_install(plugin: &Path) -> bool {
             "This copy of omdrop is missing the file that describes the receiving service, so there is nothing to set up. Install the plugin again.",
         );
     }
-    if c.receiver.is_none() && !crate::util::is_readable(&plugin.join("bin/airdrop-serve.py")) {
-        die(
-            "This copy of omdrop is missing the program that receives files. Install the plugin again.",
-        );
-    }
     let raw = std::fs::read_to_string(&template)
         .unwrap_or_else(|_| die("omdrop could not read its own files."));
-    let rendered = render_unit(
-        crate::util::strip_trailing_newlines(&raw),
-        plugin,
-        c.receiver.as_deref(),
-    )
-    .unwrap_or_else(|| {
-        die("omdrop is installed under a path with a line break in it, so the receiving service was left alone.")
-    });
-    // A unit with the placeholder still in it starts nothing, and it would
-    // fail at the worst moment -- when someone is trying to send a file.
-    if rendered.contains("@PLUGIN_DIR@") {
-        die(
-            "omdrop could not work out where it is installed, so the receiving service was left alone.",
-        );
-    }
+    let rendered = render_unit(crate::util::strip_trailing_newlines(&raw), plugin, &c.receiver)
+        .unwrap_or_else(|| {
+            die("The receiving service template or installation path is invalid. Reinstall Omdrop. The service was left alone.")
+        });
     let target = c.config_home.join("systemd/user").join(UNIT);
     if let Some(dir) = target.parent()
         && std::fs::create_dir_all(dir).is_err()
@@ -1011,30 +964,14 @@ pub fn unit_install(plugin: &Path) -> bool {
 /// fresh install without being asked.
 pub fn setup_install() -> bool {
     let c = ctx();
-    let plugin = c
-        .plugin_dir()
-        .unwrap_or_else(|| {
-            die("omdrop cannot tell where it is installed, so it did not change anything.")
-        })
-        .to_path_buf();
-    let mut did = false;
-    if unit_install(&plugin) {
-        did = true;
+    let plugin = c.plugin_dir().unwrap_or_else(|| {
+        die("omdrop cannot tell where it is installed, so it did not change anything.")
+    });
+    let mut did = unit_install(plugin);
+    if did {
         outln!("Set up the service that receives files.");
     }
-    // A packaged copy has /usr/bin/omdrop. An existing ~/.local/bin/omdrop
-    // names the plugin's path under ~/.config, so it follows the copy
-    // link_plugin puts there, and keeps following the old one if the user
-    // declines.
-    if !plugin_packaged(&plugin) && link_command() {
-        did = true;
-    }
-    if link_plugin(&plugin) {
-        did = true;
-    }
-    if add_widget(&plugin) {
-        did = true;
-    }
+    did |= setup_packaged_plugin(plugin);
     // Received links are stored as .url files, and a Mac may send a .webloc.
     if crate::links::links_install(c.command_path()) {
         did = true;
@@ -1080,107 +1017,82 @@ pub fn setup_install() -> bool {
     did
 }
 
-/// Put `omdrop` on the user's PATH as a link to the plugin's `bin/omdrop`,
-/// the one entry point: the plugin manifest cannot declare a command, and
-/// core's own `omdrop` is off PATH, so the link never points at core. A user
-/// who put their own omdrop there outranks us; only a link into a plugin
-/// directory, or a dangling one, is replaced. Without a plugin nothing is
-/// linked.
-fn link_command() -> bool {
-    let c = ctx();
-    let Some(plugin) = c.plugin() else {
-        return false;
-    };
-    let target = plugin.dir.join("bin/omdrop");
-    let bindir = crate::util::env_nonempty("XDG_BIN_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{}/.local/bin", home())));
-    let link = bindir.join("omdrop");
-    let current = if lexists(&link) {
-        readlink_f(&link).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let target_s = target.to_string_lossy().into_owned();
-    if current.is_empty() || glob_match("*/plugins/*/bin/omdrop", &current) {
-        let made = std::fs::create_dir_all(&bindir).and_then(|()| {
-            if lexists(&link) {
-                std::fs::remove_file(&link)?;
-            }
-            std::os::unix::fs::symlink(&target, &link)
-        });
-        match made {
-            Ok(()) if current != target_s => {
-                outln!("Put the omdrop command on your PATH at {}.", link.display());
-                return true;
-            }
-            Ok(()) => {}
-            Err(_) => errln!(
-                "omdrop could not create {}, so the omdrop command is not on your PATH. Create it by hand: ln -s {target_s} {}",
-                link.display(),
-                link.display()
-            ),
-        }
-    } else if current != target_s {
-        errln!(
-            "Left {} alone: it is not ours and points at {current}.",
-            link.display()
-        );
-    }
-    false
-}
-
-/// Whether this plugin is the omdrop package's copy: one under /usr, or
-/// under OMDROP_PACKAGE_ROOT for tests.
-fn plugin_packaged(plugin: &Path) -> bool {
+/// Only the packaged CLI should replace a plugin or retire its local command.
+/// A development checkout leaves the user's installed plugin alone.
+fn setup_packaged_plugin(plugin: &Path) -> bool {
     let real = std::fs::canonicalize(plugin).unwrap_or_else(|_| plugin.to_path_buf());
     let root = crate::util::env_nonempty("OMDROP_PACKAGE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/usr"));
     let root = std::fs::canonicalize(&root).unwrap_or(root);
-    real.starts_with(&root) && real != root
+    if !real.starts_with(&root) || real == root {
+        return false;
+    }
+
+    let dir = PathBuf::from(home()).join(".config/omarchy/plugins");
+    let target = dir.join(crate::ctx::PLUGIN_ID);
+    let linked = target.is_symlink() && std::fs::canonicalize(&target).is_ok_and(|p| p == real);
+    if !linked && !link_plugin(&real, &dir, &target) {
+        // The previous clone and its command stay together if consent was
+        // declined, unavailable, or the replacement failed.
+        return false;
+    }
+    let mut changed = !linked;
+    changed |= remove_stale_command(&target, &real, &root);
+    changed |= add_widget();
+    changed
 }
 
-/// Link a packaged plugin (the omdrop package's /usr/share/omdrop) into
-/// ~/.config/omarchy/plugins, the only place the shell loads third-party
-/// plugins from, and which a package cannot write to. Only a copy under /usr
-/// does this: setup run from a development checkout never touches the user's
-/// installed plugin.
-///
+/// Match the old link itself, not its resolved destination: the old program
+/// may already be gone, and a user's own link may point through another one.
+fn remove_stale_command(target: &Path, plugin: &Path, root: &Path) -> bool {
+    let bindir = crate::util::env_nonempty("XDG_BIN_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(home()).join(".local/bin"));
+    let link = bindir.join("omdrop");
+    let Ok(old) = std::fs::read_link(&link) else {
+        return false;
+    };
+    if old != target.join("bin/omdrop")
+        && old != plugin.join("bin/omdrop")
+        && old != root.join("share/omdrop/bin/omdrop")
+        && old != root.join("lib/omdrop-core/omdrop")
+    {
+        return false;
+    }
+    if let Err(e) = std::fs::remove_file(&link) {
+        errln!(
+            "omdrop could not remove the old command link {}: {e}",
+            link.display()
+        );
+        return false;
+    }
+    outln!("Removed the old command link {}.", link.display());
+    true
+}
+
 /// A previous installation (a git or marketplace clone, or a link to another
 /// copy) is replaced only after the user agrees, which needs a terminal; the
 /// panel's first `omdrop on` runs setup without one, so it is left in place
 /// with a warning. A replaced clone goes to the trash with `gio trash`, where
 /// Files shows it (#87); without gio, or if that fails, it is moved aside to a
-/// hidden directory, which the shell ignores. It is never deleted. Same as the
-/// plugin's bash.
-/// OMDROP_PACKAGE_ROOT moves /usr for tests; it only decides whether setup
-/// links the plugin into the user's own home, so it grants nothing.
-fn link_plugin(plugin: &Path) -> bool {
+/// hidden directory, which the shell ignores. It is never deleted.
+fn link_plugin(real: &Path, dir: &Path, target: &Path) -> bool {
     use std::io::{BufRead, IsTerminal, Write};
-    if !plugin_packaged(plugin) {
-        return false;
-    }
-    let real = std::fs::canonicalize(plugin).unwrap_or_else(|_| plugin.to_path_buf());
-    let dir = PathBuf::from(format!("{}/.config/omarchy/plugins", home()));
-    let target = dir.join(crate::ctx::PLUGIN_ID);
-    let real_s = real.to_string_lossy().into_owned();
-    let is_link = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink());
-    if is_link && readlink_f(&target).as_deref() == Some(real_s.as_str()) {
-        return false;
-    }
-    if is_link && !target.exists() {
-        let _ = std::fs::remove_file(&target);
-    } else if lexists(&target) {
-        let old = readlink_f(&target).unwrap_or_else(|| target.to_string_lossy().into_owned());
+    let is_link = target.is_symlink();
+    if is_link && matches!(target.try_exists(), Ok(false)) {
+        let _ = std::fs::remove_file(target);
+    } else if lexists(target) {
+        let old = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let old = old.display();
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             errln!(
                 "A previous Omdrop plugin installation is at {old}, so the shell still runs it rather than the omdrop package. Run omdrop setup in a terminal to replace it."
             );
             return false;
         }
-        let have = manifest_version(&target);
-        let want = manifest_version(&real);
+        let have = manifest_version(target);
+        let want = manifest_version(real);
         let with = match (&have, &want) {
             (Some(h), Some(w)) if crate::driver::version_lt(h, w) => {
                 format!("with a newer version ({h} → {w})")
@@ -1208,14 +1120,14 @@ fn link_plugin(plugin: &Path) -> bool {
             return false;
         }
         if is_link {
-            if std::fs::remove_file(&target).is_err() {
+            if std::fs::remove_file(target).is_err() {
                 errln!("omdrop could not remove the link {}.", target.display());
                 return false;
             }
         } else if crate::util::have("gio") && {
             // Judged by the result: a copy that is gone went to the trash.
             run_quiet("gio", &[std::ffi::OsStr::new("trash"), target.as_os_str()]);
-            !lexists(&target)
+            !lexists(target)
         } {
             outln!(
                 "Moved the previous installation to the trash. Restore it from Files if needed."
@@ -1224,7 +1136,7 @@ fn link_plugin(plugin: &Path) -> bool {
             let (_, stamp) = crate::proc::capture("date", &["+%Y%m%d-%H%M%S"]);
             let stamp = String::from_utf8_lossy(&stamp).trim().to_string();
             let aside = dir.join(format!(".{}.replaced-{stamp}", crate::ctx::PLUGIN_ID));
-            if std::fs::rename(&target, &aside).is_err() {
+            if std::fs::rename(target, &aside).is_err() {
                 errln!(
                     "omdrop could not move {} aside, so it left it in place.",
                     target.display()
@@ -1237,8 +1149,8 @@ fn link_plugin(plugin: &Path) -> bool {
             );
         }
     }
-    let made =
-        std::fs::create_dir_all(&dir).and_then(|()| std::os::unix::fs::symlink(&real, &target));
+    let real_s = real.display();
+    let made = std::fs::create_dir_all(dir).and_then(|()| std::os::unix::fs::symlink(real, target));
     if made.is_err() {
         errln!(
             "omdrop could not link {} to {real_s}, so the bar has no Omdrop widget. Create the link by hand: ln -s {real_s} {}",
@@ -1258,14 +1170,9 @@ fn link_plugin(plugin: &Path) -> bool {
 /// Add the packaged plugin's widget to the bar, once. Kept apart from the
 /// link, so a failed `omarchy plugin enable` is retried by the next setup,
 /// and remembered once it worked, so a user who later removes the widget
-/// keeps it removed. Same as the plugin's bash.
-fn add_widget(plugin: &Path) -> bool {
-    let real = std::fs::canonicalize(plugin).unwrap_or_else(|_| plugin.to_path_buf());
-    let target =
-        PathBuf::from(format!("{}/.config/omarchy/plugins", home())).join(crate::ctx::PLUGIN_ID);
-    let linked = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink())
-        && readlink_f(&target).as_deref() == Some(&*real.to_string_lossy());
-    if !linked || setting_get("widget_added") == "1" {
+/// keeps it removed.
+fn add_widget() -> bool {
+    if setting_get("widget_added") == "1" {
         return false;
     }
     if run_quiet("omarchy-plugin-enable", &[crate::ctx::PLUGIN_ID]) == 0 {
@@ -1287,35 +1194,6 @@ fn manifest_version(dir: &Path) -> Option<String> {
     v.get("version")?.as_str().map(str::to_string)
 }
 
-/// `readlink -f`: every link followed; a missing last component is allowed.
-fn readlink_f(p: &Path) -> Option<String> {
-    if let Ok(r) = std::fs::canonicalize(p) {
-        return Some(r.to_string_lossy().into_owned());
-    }
-    let mut path = p.to_path_buf();
-    for _ in 0..40 {
-        match std::fs::read_link(&path) {
-            Ok(next) => {
-                path = if next.is_absolute() {
-                    next
-                } else {
-                    path.parent()?.join(next)
-                };
-            }
-            Err(_) => {
-                let parent = std::fs::canonicalize(path.parent()?).ok()?;
-                return Some(
-                    parent
-                        .join(path.file_name()?)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-        }
-    }
-    None
-}
-
 pub fn cmd_setup() -> i32 {
     if !setup_install() {
         outln!("Everything omdrop sets up for you was already in place.");
@@ -1329,13 +1207,6 @@ pub fn cmd_setup() -> i32 {
             outln!("  - {say}");
         }
     }
-    let offers = crate::driver::core_offers();
-    if !offers.is_empty() {
-        outln!("\nTo do:");
-        for (_, say) in &offers {
-            outln!("  - {say}");
-        }
-    }
     crate::links::skills_offer();
     0
 }
@@ -1345,7 +1216,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durations_follow_the_bash() {
+    fn durations_use_minutes_by_default_and_reject_overflow() {
         assert_eq!(parse_duration("10m"), Ok(("10m".into(), 600)));
         assert_eq!(parse_duration("3"), Ok(("3m".into(), 180)));
         assert_eq!(parse_duration("5"), Ok(("5m".into(), 300)));
@@ -1370,44 +1241,35 @@ mod tests {
     }
 
     #[test]
-    fn the_core_receiver_replaces_only_the_program_in_execstart() {
-        let template = "WorkingDirectory=@PLUGIN_DIR@\nExecStart=/usr/bin/python3 @PLUGIN_DIR@/bin/airdrop-serve.py --iface awdl0 --port 8771\nReadWritePaths=%h/Downloads";
-        let plugin = Path::new("/home/u/.config/omarchy/plugins/netmojo.omdrop");
-        let py = render_unit(template, plugin, None).unwrap();
-        assert!(py.contains("ExecStart=/usr/bin/python3 /home/u/.config/omarchy/plugins/netmojo.omdrop/bin/airdrop-serve.py --iface awdl0 --port 8771"));
-        let rx = Path::new("/usr/lib/omdrop-core/omdrop-receiver");
-        let rs = render_unit(template, plugin, Some(rx)).unwrap();
-        assert!(
-            rs.contains(
-                "\nExecStart=/usr/lib/omdrop-core/omdrop-receiver --iface awdl0 --port 8771\n"
-            ),
-            "{rs}"
-        );
-        assert!(
-            rs.starts_with("WorkingDirectory=/home/u/.config/omarchy/plugins/netmojo.omdrop\n")
-        );
-        let odd = render_unit(
-            template,
-            plugin,
-            Some(Path::new("/opt/my dir/omdrop-receiver")),
+    fn the_packaged_unit_starts_the_receiver_with_the_advertised_port() {
+        let unit = render_unit(
+            include_str!("../../../../share/airdrop-receiver.service"),
+            Path::new("/usr/share/omdrop"),
+            Path::new("/usr/lib/omdrop-core/omdrop-receiver"),
         )
         .unwrap();
-        assert!(
-            odd.contains("ExecStart=\"/opt/my dir/omdrop-receiver\" --iface"),
-            "{odd}"
-        );
+        assert!(unit.contains("\nWorkingDirectory=/usr/share/omdrop\n"));
+        assert!(unit.contains(
+            "\nExecStart=/usr/lib/omdrop-core/omdrop-receiver --iface awdl0 --port 8771\n"
+        ));
     }
 
     #[test]
     fn paths_in_unit_text_are_one_word_and_never_add_lines() {
-        let template = "WorkingDirectory=@PLUGIN_DIR@\nExecStart=/usr/bin/python3 @PLUGIN_DIR@/bin/airdrop-serve.py --iface awdl0";
-        let spaced = render_unit(template, Path::new("/home/u/my 100% plugins"), None).unwrap();
+        let template = "WorkingDirectory=@PLUGIN_DIR@\nExecStart=@RECEIVER@ --iface awdl0";
+        let plugin = Path::new("/home/u/my 100% plugins");
+        let receiver = Path::new("/opt/my $dir/omdrop-receiver");
         assert_eq!(
-            spaced,
-            "WorkingDirectory=/home/u/my 100%% plugins\nExecStart=/usr/bin/python3 \"/home/u/my 100%% plugins/bin/airdrop-serve.py\" --iface awdl0"
+            render_unit(template, plugin, receiver).as_deref(),
+            Some(
+                "WorkingDirectory=/home/u/my 100%% plugins\nExecStart=\"/opt/my $$dir/omdrop-receiver\" --iface awdl0"
+            )
         );
+        let malicious = Path::new("/home/u/x\nExecStartPre=/evil");
+        assert_eq!(render_unit(template, malicious, receiver), None);
+        assert_eq!(render_unit(template, plugin, malicious), None);
         assert_eq!(
-            render_unit(template, Path::new("/home/u/x\nExecStartPre=/evil"), None),
+            render_unit("ExecStart=/old/program", plugin, receiver),
             None
         );
         assert_eq!(

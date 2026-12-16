@@ -1171,8 +1171,49 @@ pub(crate) fn run(env: &Env, cmd: &Cmd, out: &mut dyn Write, err: &mut dyn Write
     }
 }
 
-/// `python3 identity.py ARGS`, in process.
+/// The CLI integration binary must never read the tester's passwd home or
+/// keyring. XDG paths alone do not redirect the key files or kernel cache.
+#[cfg(feature = "cli-test-fixture")]
+fn fixture(root: &std::path::Path) -> Env {
+    assert!(
+        !crate::sys::euid_is_root(),
+        "run CLI tests as a regular user"
+    );
+    assert!(root.is_absolute(), "the CLI fixture needs an absolute root");
+    let user = User::from_parts(
+        false,
+        crate::sys::getuid(),
+        0,
+        root.join("home"),
+        |k| std::env::var_os(k),
+        None,
+    );
+    let op = root.join("bin/op");
+    Env {
+        user,
+        keyring: Box::<crate::keyring::fake::FakeKeyring>::default(),
+        op: op.is_file().then_some(op),
+        check_apple: Box::new(check_apple),
+        clock: Box::new(crate::resolver::now),
+        #[cfg(test)]
+        hook: None,
+    }
+}
+
+/// Run a single identity operation in the protected CLI child.
 pub(crate) fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    // Let the harness check isolation before issuing any real command. A
+    // binary built without the dev feature rejects this argument at parse time.
+    #[cfg(feature = "cli-test-fixture")]
+    let isolated =
+        std::env::var_os("OMDROP_CLI_TEST_ROOT").map(|root| fixture(std::path::Path::new(&root)));
+    #[cfg(feature = "cli-test-fixture")]
+    if let Some(env) = &isolated
+        && args == ["--fixture-keys"]
+    {
+        let _ = writeln!(out, "{}", env.user.keys.display());
+        return 0;
+    }
     let cmd = match crate::args::parse(args) {
         Parse::Run(cmd) => cmd,
         Parse::Exit {
@@ -1185,18 +1226,19 @@ pub(crate) fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
             return code;
         }
     };
-    let user = match User::current(None) {
-        Ok(u) => u,
+    // Keep keys out of core dumps and away from same-UID ptrace.
+    let _ = crate::sys::protect_process();
+    #[cfg(feature = "cli-test-fixture")]
+    if let Some(env) = isolated {
+        return run(&env, &cmd, out, err);
+    }
+    match User::current(None) {
+        Ok(user) => run(&Env::production(user), &cmd, out, err),
         Err(e) => {
             warn(err, format_args!("omdrop: {e}"));
-            return 1;
+            1
         }
-    };
-    let env = Env::production(user);
-    // Keep keys out of core dumps and away from same-UID ptrace, as
-    // lifecycle.main did before every command. Best effort, as there.
-    let _ = crate::sys::protect_process();
-    run(&env, &cmd, out, err)
+    }
 }
 
 #[cfg(test)]

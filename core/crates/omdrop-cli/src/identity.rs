@@ -1,5 +1,4 @@
-//! The identity commands (`identity.py`'s command line, run in a child of
-//! this binary), the identity lock, and the move from ~/.opendrop to ~/.omdrop.
+//! Identity subprocesses, the identity lock, and migration from ~/.opendrop.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -15,7 +14,6 @@ use crate::proc::code_of;
 use crate::util::{die, have, home, mkdir_private};
 
 pub enum Out {
-    /// `$(...)`.
     Capture,
     Inherit,
     Null,
@@ -26,32 +24,12 @@ pub struct IdResult {
     pub stdout: String,
 }
 
-/// Run one identity command, as the bash ran `"$ID_PY" ARGS`: in a child
-/// process, `omdrop __identity ARGS` (this same binary, through
-/// /proc/self/exe), or with `OMDROP_IMPLEMENTATION=python` the plugin's identity.py. A
-/// child because the identity code protects the process that holds keys --
-/// no core dumps, hard limit 0, not dumpable -- and done in this process that
-/// would carry over to everything `omdrop` starts afterwards, the root
-/// radio helper included, whose crashes then could not be diagnosed.
+/// Run identity operations in a child. The process holding keys disables
+/// core dumps and sets a hard limit of zero. Doing that in the parent would
+/// also disable crash diagnostics for the radio helper it starts later.
 pub fn id(args: &[&str], out: Out, show_stderr: bool) -> IdResult {
-    let c = ctx();
-    let mut cmd = match c
-        .plugin_dir()
-        .filter(|_| c.legacy)
-        .map(|d| d.join("bin/identity.py"))
-        .filter(|p| p.is_file())
-    {
-        Some(script) => {
-            let mut cmd = Command::new("python3");
-            cmd.arg(script);
-            cmd
-        }
-        None => {
-            let mut cmd = Command::new("/proc/self/exe");
-            cmd.arg0("omdrop").arg(IDENTITY_SUBCOMMAND);
-            cmd
-        }
-    };
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg0("omdrop").arg(IDENTITY_SUBCOMMAND);
     cmd.args(args).stderr(if show_stderr {
         Stdio::inherit()
     } else {
@@ -87,14 +65,13 @@ pub fn id(args: &[&str], out: Out, show_stderr: bool) -> IdResult {
     }
 }
 
-/// The hidden subcommand that runs one identity command and exits with its
-/// status: identity.py's command line, now inside this binary.
+/// The private entry point for a single identity operation.
 pub const IDENTITY_SUBCOMMAND: &str = "__identity";
 
 pub fn cmd_identity_child(args: &[String]) -> i32 {
     let mut out = io::stdout();
     let mut err = io::stderr();
-    // A panic must fail this one step, as an uncaught Python exception exited 1.
+    // An identity failure must not terminate the parent or skip its cleanup.
     let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         omdrop_identity::cli::run(args, &mut out, &mut err)
     }))
@@ -181,18 +158,7 @@ pub fn cmd_identity(args: &[String]) -> i32 {
             id(&["lock"], Out::Inherit, true).code
         }
         "1password" => match rest.first().copied().unwrap_or("") {
-            "import" => {
-                crate::driver::driver_identity_ready();
-                let mut a = vec!["import"];
-                a.extend(&rest[1..]);
-                id(&a, Out::Inherit, true).code
-            }
-            "use" => {
-                crate::driver::driver_identity_ready();
-                let mut a = vec!["use"];
-                a.extend(&rest[1..]);
-                id(&a, Out::Inherit, true).code
-            }
+            "import" | "use" => id(&rest, Out::Inherit, true).code,
             "off" => id(&["1password-off"], Out::Inherit, true).code,
             _ => die(
                 "usage: omdrop identity 1password import [--vault V] [--title T] | use ITEM [--vault V] | off",
@@ -346,9 +312,7 @@ pub fn copy_failed_message() -> String {
     )
 }
 
-/// Run before anything reads the identity. Says what it did, on stderr
-/// (the bash called it `>&2`), because a copied identity is something the
-/// person may want to know about.
+/// Report migrations on stderr so they never corrupt machine-readable output.
 pub fn prepare_identity() -> bool {
     match migrate_identity() {
         Migrated::Copied => {

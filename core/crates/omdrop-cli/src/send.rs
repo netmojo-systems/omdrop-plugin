@@ -1,9 +1,8 @@
 //! Sending, and the peers the radio can hear.
 //!
 //! Sending needs no service and no window of its own: it is one outbound
-//! connection to a device the radio can already hear, made by send-to-peer,
-//! which ships with the driver because the peer table it reads is the
-//! firmware's. It dials a peer's EUI-64 link-local address directly: an
+//! connection to a device the radio can already hear, made by send-to-peer.
+//! It dials a peer's EUI-64 link-local address directly: an
 //! Apple device in Everyone mode answers /Discover while publishing no
 //! `_airdrop._tcp` instance at all.
 
@@ -18,7 +17,7 @@ use serde::Serialize;
 
 use crate::config::{effective_name, setting_set};
 use crate::ctx::{DEFAULT_SEND_WAIT, DEFAULT_WINDOW, ctx};
-use crate::driver::{awdl_link_local, radio_pkg, radio_update};
+use crate::driver::awdl_link_local;
 use crate::identity::{Out, id};
 use crate::names::{Lookup, Watch};
 use crate::proc::{
@@ -113,9 +112,6 @@ fn radio_on() -> bool {
         == Some(serde_json::Value::Bool(true))
 }
 
-/// The sender, told which root helper to use: the one `on` chose. Left to
-/// itself, a core send-to-peer installed beside a 0.9.x driver would pick
-/// the core omdrop-radio, which has no backend hooks to list peers with.
 fn sender_cmd() -> Command {
     let c = ctx();
     let mut cmd = Command::new(&c.sender);
@@ -125,13 +121,10 @@ fn sender_cmd() -> Command {
     cmd
 }
 
-/// `"$SENDER" --help 2>&1 | grep -q PATTERN`: what the installed driver's
-/// sender understands. The driver and this command are versioned apart.
-fn sender_help_has(pattern: &str) -> bool {
-    let mut cmd = sender_cmd();
-    cmd.arg("--help");
-    let (_, out) = capture_merged(cmd);
-    String::from_utf8_lossy(&out).contains(pattern)
+fn check_sender() {
+    if !is_executable(&ctx().sender) {
+        die("The program that sends files is missing. Reinstall the omdrop package.");
+    }
 }
 
 fn describe_files(files: &[OsString]) -> String {
@@ -143,13 +136,7 @@ fn describe_files(files: &[OsString]) -> String {
 }
 
 fn require_sender() {
-    if !is_executable(&ctx().sender) {
-        die(format!(
-            "The program that sends files is not installed. It comes with the {}. {}",
-            radio_pkg(),
-            radio_update()
-        ));
-    }
+    check_sender();
     if !awdl_link_local() {
         die(
             "The Apple-compatible radio is not running, so nobody can be heard and nothing can be sent. Start it with: omdrop on 10m",
@@ -328,28 +315,7 @@ pub fn cmd_send(args: &[OsString]) -> i32 {
     if to.contains('\n') {
         die("send: a recipient is one name or address, not several lines");
     }
-    if !is_executable(&c.sender) {
-        die(format!(
-            "The program that sends files is not installed. It comes with the {}. {}",
-            radio_pkg(),
-            radio_update()
-        ));
-    }
-    // A driver older than 0.5.0 sends one file only; its usage line says so.
-    if files.len() > 1 && !sender_help_has("[file ...]") {
-        die(format!(
-            "Sending several files at once needs a newer {}. {}",
-            radio_pkg(),
-            radio_update()
-        ));
-    }
-    if !urls.is_empty() && !sender_help_has("--url") {
-        die(format!(
-            "Sending a link needs a newer {}. {}",
-            radio_pkg(),
-            radio_update()
-        ));
-    }
+    check_sender();
 
     let payload: Vec<String> = urls
         .iter()
@@ -713,17 +679,12 @@ fn choose_peer(to: &str, payload: &[String]) -> String {
 /// advertising together (TERM, then KILL two seconds later). Each pass takes
 /// the named-lookup turn, waiting out another program's lookup first.
 ///
-/// When the sender's rows can be trusted as they stream in
-/// (`sender_names_clean`), the first device whose whole name is the one
-/// wanted, ignoring case, is chosen the moment it answers: its address is
-/// returned latched and the rest of the pass is stopped, so a slower device,
-/// even one with the same name, is not waited for. Otherwise, and for a name
-/// only part of one, each pass is finished before choosing.
+/// Only the bundled sender guarantees one row per peer: wait for the full
+/// listing before choosing a partial match or trusting an override.
 fn find_by_name(want: &str, shown: &str) -> (String, i32, Option<String>) {
     let c = ctx();
     let start = Instant::now();
     let deadline = start + Duration::from_secs(c.name_wait);
-    let fast = crate::driver::sender_names_clean();
     let mut order: Vec<String> = Vec::new();
     let mut row_of: HashMap<String, String> = HashMap::new();
     let mut said: HashMap<String, ()> = HashMap::new();
@@ -773,7 +734,7 @@ fn find_by_name(want: &str, shown: &str) -> (String, i32, Option<String>) {
                         outln!("Heard from {}.", row.name);
                     }
                     let name = row.name.to_lowercase();
-                    if fast && name == want {
+                    if c.core_sender && name == want {
                         latched = Some(row.mac);
                         return ControlFlow::Break(());
                     }
@@ -856,56 +817,20 @@ enum Pass {
     Selected,
 }
 
-/// One lookup: probe whether the sender can stream names (so they arrive
-/// as each device answers), then `--list --names [--stream]`, its stdout
-/// and stderr together, line by line, all before the deadline.
+/// Use a separate session so cancellation or an early match also stops the advert.
 fn name_pass(deadline: Instant, on_line: &mut dyn FnMut(&str) -> ControlFlow<()>) -> Pass {
-    let mut probe = sender_cmd();
-    probe.arg("--help");
-    let help = match run_bounded(&mut probe, deadline, &mut |_| ControlFlow::Continue(())) {
-        Bounded::Done(_, out) => out,
-        Bounded::TimedOut => return Pass::TimedOut,
-        Bounded::Failed(_) | Bounded::Stopped => String::new(),
-    };
-    let mut lookup = sender_cmd();
-    lookup.args(["--list", "--names"]);
-    if help.contains("--stream") {
-        lookup.arg("--stream");
-    }
-    match run_bounded(&mut lookup, deadline, on_line) {
-        Bounded::Done(rc, _) => Pass::Done(rc),
-        Bounded::TimedOut => Pass::TimedOut,
-        Bounded::Failed(rc) => Pass::Done(rc),
-        Bounded::Stopped => Pass::Selected,
-    }
-}
-
-enum Bounded {
-    Done(i32, String),
-    TimedOut,
-    Failed(i32),
-    /// `on_line` asked to stop; the session was stopped and its pipe closed.
-    Stopped,
-}
-
-/// Run in a session of its own with stdout and stderr on one pipe, handing
-/// each line over as it comes. At the deadline, on a cancel, or when
-/// `on_line` breaks, the whole session goes.
-fn run_bounded(
-    cmd: &mut Command,
-    deadline: Instant,
-    on_line: &mut dyn FnMut(&str) -> ControlFlow<()>,
-) -> Bounded {
+    let mut cmd = sender_cmd();
+    cmd.args(["--list", "--names", "--stream"]);
     let Ok((read, write)) = pipe() else {
-        return Bounded::Failed(126);
+        return Pass::Done(126);
     };
     let Ok(write2) = write.try_clone() else {
-        return Bounded::Failed(126);
+        return Pass::Done(126);
     };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(write))
         .stderr(Stdio::from(write2));
-    let spawned = spawn_session(cmd);
+    let spawned = spawn_session(&mut cmd);
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     let mut child: Child = match spawned {
         Ok(c) => c,
@@ -914,7 +839,7 @@ fn run_bounded(
                 "omdrop: {}: {e}",
                 cmd.get_program().to_string_lossy()
             ));
-            return Bounded::Failed(if e.kind() == std::io::ErrorKind::NotFound {
+            return Pass::Done(if e.kind() == std::io::ErrorKind::NotFound {
                 127
             } else {
                 126
@@ -922,32 +847,27 @@ fn run_bounded(
         }
     };
     let mut reader = LineReader::new(read);
-    let mut all = String::new();
     loop {
         match reader.read_line(Some(deadline)) {
             Read1::Signal => cancelled(Some(&mut child)),
             Read1::Line(l) => {
-                let line = String::from_utf8_lossy(&l).into_owned();
-                if on_line(&line).is_break() {
+                if on_line(&String::from_utf8_lossy(&l)).is_break() {
                     stop_group(&mut child);
-                    drop(reader);
-                    return Bounded::Stopped;
+                    return Pass::Selected;
                 }
-                all.push_str(&line);
-                all.push('\n');
             }
             Read1::Eof => break,
             Read1::Timeout => {
                 stop_group(&mut child);
-                return Bounded::TimedOut;
+                return Pass::TimedOut;
             }
         }
     }
     match wait_cancellable(&mut child, Some(deadline)) {
-        Some(rc) => Bounded::Done(rc, all),
+        Some(rc) => Pass::Done(rc),
         None => {
             stop_group(&mut child);
-            Bounded::TimedOut
+            Pass::TimedOut
         }
     }
 }
@@ -1000,13 +920,6 @@ pub fn cmd_peers(args: &[String]) -> i32 {
         die("omdrop peers: --stream is for the panel and needs --json -n");
     }
     require_sender();
-    if names && !sender_help_has("--names") {
-        die(format!(
-            "Looking up peer names needs a newer {}. {}",
-            radio_pkg(),
-            radio_update()
-        ));
-    }
     // One named lookup at a time per user, whichever program asks: overlapping
     // ones piled up adverts and connection bursts until names stopped resolving.
     let turn = match names.then(crate::names::lookup) {
@@ -1028,12 +941,9 @@ pub fn cmd_peers(args: &[String]) -> i32 {
     }
     // --stream: one JSON object per peer, the moment that peer answers, so
     // the panel shows a name seconds after it arrives. Still its own process
-    // group, so stopping this command stops the sender and its advert. A
-    // driver too old for --stream gives the same lines, all at the end.
+    // group, so stopping this command stops the sender and its advert.
     if stream {
-        if sender_help_has("--stream") {
-            cmd.arg("--stream");
-        }
+        cmd.arg("--stream");
         return peers_stream(&mut cmd);
     }
     // Naming takes fifteen to twenty seconds (measured 2026-09-21), and
@@ -1058,17 +968,13 @@ pub fn cmd_peers(args: &[String]) -> i32 {
 
 /// A named lookup that keeps each name as its row arrives, so the programs
 /// following it show the name then, and answers with the listing the sender
-/// prints without `--stream`. A sender without `--stream` prints it all at
-/// its end.
+/// prints without `--stream`.
 fn named_listing(cmd: &mut Command) -> (i32, String) {
     let keep = &mut |line: &str| {
         if let Some(row) = parse_row(line) {
             crate::names::store(std::slice::from_ref(&row));
         }
     };
-    if !sender_help_has("--stream") {
-        return listing(cmd, keep);
-    }
     // The table's order, for the listing: a stream comes in the order devices answer.
     let mut table = sender_cmd();
     table.arg("--list").stderr(Stdio::null());

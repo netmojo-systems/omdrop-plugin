@@ -3,7 +3,7 @@
 //! and the one firewall rule Omdrop needs.
 
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -16,9 +16,7 @@ use crate::identity::{Out, id};
 use crate::proc::{
     Captured, capture, capture_bounded, capture_cmd, run, run_quiet, timeout_duration,
 };
-use crate::util::{
-    die, env_nonempty, have, home, is_executable, py_json, shell_quote, strip_trailing_newlines,
-};
+use crate::util::{die, env_nonempty, have, home, is_executable, py_json, shell_quote};
 
 const DRIVER_REPO: &str = "https://github.com/netmojo-systems/omdrop-awdl.git";
 /// The package name a repository would carry it under, and the fallback source.
@@ -33,25 +31,12 @@ pub const DRIVER_COMMIT: &str = "59090897cc36ba16cb884efd64db15115b7a0320";
 /// installed driver: a fix inside the helper changes nothing a feature probe
 /// could see.
 const DRIVER_VERSION: &str = "0.11.0";
-/// The first driver whose sender, send-to-peer and advertiser follow the
-/// identity contract. Moving the identity into 1Password needs it.
-const DRIVER_IDENTITY_VERSION: &str = "0.7.0";
-/// The Python receiver's one outside import, and the kernel keyring library
-/// it reads the 1Password identity cache through.
-const RECEIVER_PKGS: &str = "python-libarchive-c keyutils";
 
-/// The oldest omdrop-awdl helper contract this works with, for every backend
-/// that probes. 0.7.0 is the first whose sender, send-to-peer and advertiser
-/// follow the identity contract. Newer features are found by asking the
-/// sender (`--help`), not by version.
-const BACKEND_CONTRACT_MIN: &str = "0.7.0";
-/// The first omdrop-awdl whose sender keeps every peer on one line of its own (the plugin's
-/// NAMES_CLEAN_VERSION): a streamed row from it can't be forged inside another device's name.
-const NAMES_CLEAN_VERSION: &str = "0.10.1";
-/// Item IDs Omdrop reports itself, and the panel acts on. A backend's own
-/// item under one of these names is passed on as backend-<id>, so its
-/// sentence still shows but no button offers a fix that cannot fix it.
-const PLUGIN_ITEM_IDS: [&str; 4] = ["driver", "library", "service", "firewall"];
+/// The hook API accepted by `omdrop-radio start`, independent of the
+/// backend package's version.
+const HOOKS_VERSION: u64 = 1;
+/// A backend cannot claim one of the panel's own actions.
+const PLUGIN_ITEM_IDS: [&str; 3] = ["driver", "service", "firewall"];
 /// A probe is a few hundred bytes; anything past this is not an answer.
 const PROBE_MAX: usize = 1 << 20;
 
@@ -87,28 +72,6 @@ pub fn awdl_link_local() -> bool {
         &["-6", "addr", "show", "dev", "awdl0", "scope", "link"],
     );
     String::from_utf8_lossy(&out).contains("inet6")
-}
-
-/// What the receiver needs installed. The core receiver needs nothing; the
-/// Python one needs its archive library, probed by the API it calls, and
-/// libkeyutils, found the way the receiver loads it (by soname, so Debian's
-/// multiarch directory counts). Asked of the interpreter the receiver's unit
-/// runs, not whichever python3 PATH finds first (mise, pyenv, a venv).
-pub fn receiver_libs_installed() -> bool {
-    if ctx().receiver.is_some() {
-        return true;
-    }
-    let python = std::env::var("OMDROP_RECEIVER_PYTHON")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "/usr/bin/python3".to_string());
-    run_quiet(
-        &python,
-        &[
-            "-c",
-            "from libarchive import stream_reader; import ctypes; ctypes.CDLL(\"libkeyutils.so.1\")",
-        ],
-    ) == 0
 }
 
 /// OMDROP_SYSFS lets the tests describe the hardware instead of depending on
@@ -161,25 +124,13 @@ fn no_apple_broadcom_say() -> &'static str {
     }
 }
 
-// The radio half is a separate package: omdrop-awdl for Apple's Broadcom
-// Wi-Fi, or another radio backend. A backend may describe itself through
-// `<helper> probe --json`, run unprivileged (the plugin's
-// docs/radio-backend.md; omdrop-radio relays its hooks' answer). One that
-// does owns the hardware and installation checks for its own radio; one
-// that does not is taken to be omdrop-awdl on Apple's Broadcom Wi-Fi and
-// gets the Broadcom checks, unchanged. omdrop-awdl 0.9.x answers a
-// subcommand it does not know with its usage and exit 2: "no probe".
-// omdrop-awdl 0.10.0 and later answer through their hooks as backend
-// `awdl`: their hardware and radio findings are the probe's, but the
-// package is still the Broadcom driver install-driver builds and updates.
-
-/// What the helper said when asked.
+/// `omdrop-radio probe --json` relays the installed backend's own checks.
+/// Only `awdl` is managed by install-driver. Without a working probe we
+/// can offer that package only on an Apple Silicon Mac with Broadcom Wi-Fi.
 enum Probe {
-    /// No answer that counts: omdrop-awdl, or no helper at all.
+    /// No backend installed, or no valid reply from its probe.
     None,
-    /// It did not answer in time. Still a backend that probes: omdrop-awdl
-    /// answers an unknown command at once, so falling back to its Broadcom
-    /// checks would only tell a non-Mac it is not one.
+    /// Do not guess which package to install for an unresponsive backend.
     Hung,
     /// A JSON object with a non-empty `backend` string.
     Answer(Map<String, Value>),
@@ -232,35 +183,14 @@ fn radio_probe() -> &'static Probe {
     &PROBE
 }
 
-fn probing() -> bool {
-    !matches!(radio_probe(), Probe::None)
+fn hooks_supported(probe: &Map<String, Value>) -> bool {
+    probe.get("hooks").and_then(Value::as_u64) == Some(HOOKS_VERSION)
 }
 
 /// omdrop-awdl answering through its hooks: the driver package
 /// install-driver manages, whose version it checks against DRIVER_VERSION.
 fn awdl_backend() -> bool {
-    matches!(radio_probe(), Probe::Answer(_)) && probe_field("backend") == "awdl"
-}
-
-/// A backend that probes and is a package of its own, which install-driver
-/// leaves alone. One that hangs counts: it is not known to be omdrop-awdl.
-fn foreign_backend() -> bool {
-    probing() && !awdl_backend()
-}
-
-/// Whether each streamed `--list --names` row can be trusted as it arrives: core's own sender,
-/// or omdrop-awdl at NAMES_CLEAN_VERSION or newer, by its probe. A missing or hung probe, another
-/// backend, or an older version all count as no, as `sender_names_clean` does in `bin/omdrop`.
-pub fn sender_names_clean() -> bool {
-    ctx().core_sender
-        || (awdl_backend() && {
-            let version = probe_field("version");
-            !version.is_empty() && vercmp(&version, NAMES_CLEAN_VERSION).is_ge()
-        })
-}
-
-fn radio_probe_hung() -> bool {
-    matches!(radio_probe(), Probe::Hung)
+    probe_field("backend") == "awdl"
 }
 
 fn radio_probe_hung_say() -> String {
@@ -271,40 +201,14 @@ fn radio_probe_hung_say() -> String {
     )
 }
 
-/// Python's `str()`, which the plugin's probe readers print with.
-fn py_str(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Null => "None".to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn py_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
-/// One field of the probe as text: strings as they are, booleans as
-/// true/false, anything absent as nothing.
-fn probe_field(name: &str) -> String {
+fn probe_field(name: &str) -> &'static str {
     let Probe::Answer(o) = radio_probe() else {
-        return String::new();
+        return "";
     };
-    let text = match o.get(name) {
-        None | Some(Value::Null) => return String::new(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(v) => py_str(v),
-    };
-    strip_trailing_newlines(&text).to_string()
+    o.get(name)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
 }
 
 /// The backend's blockers, in its order, with an ID the panel acts on
@@ -320,63 +224,27 @@ fn probe_missing() -> Vec<(String, String)> {
         .iter()
         .filter_map(|m| {
             let m = m.as_object()?;
-            let id = m.get("id").filter(|v| py_truthy(v))?;
-            let say = m.get("say").filter(|v| py_truthy(v))?;
-            let id = py_str(id);
-            let id = if PLUGIN_ITEM_IDS.contains(&id.as_str()) {
+            let id = m.get("id")?.as_str()?.trim();
+            let say = m.get("say")?.as_str()?.trim();
+            if id.is_empty() || say.is_empty() {
+                return None;
+            }
+            let id = if PLUGIN_ITEM_IDS.contains(&id) {
                 format!("backend-{id}")
             } else {
-                id
+                id.to_string()
             };
-            let say = py_str(say).split_whitespace().collect::<Vec<_>>().join(" ");
+            let say = say.split_whitespace().collect::<Vec<_>>().join(" ");
             Some((id, say))
         })
         .collect()
 }
 
-fn or_none(s: &str) -> &str {
-    if s.is_empty() { "none" } else { s }
-}
-
-/// Whether the backend follows at least the minimum contract. One that
-/// names none is taken to follow none.
-fn backend_contract_ok() -> bool {
-    let contract = probe_field("contract");
-    !contract.is_empty() && vercmp(&contract, BACKEND_CONTRACT_MIN).is_ge()
-}
-
-fn backend_contract_say() -> String {
+fn backend_hooks_say() -> String {
     format!(
-        "The installed radio backend ({}) follows helper contract {}, older than the {BACKEND_CONTRACT_MIN} this version of Omdrop needs. Update its package.",
-        probe_field("backend"),
-        or_none(&probe_field("contract"))
+        "The installed radio backend ({}) does not provide version {HOOKS_VERSION} radio hooks. Update its package.",
+        probe_field("backend")
     )
-}
-
-/// For messages that ask for a newer or missing radio helper: what provides
-/// it. `omdrop install-driver` builds omdrop-awdl, with or without its
-/// hooks; any other backend that probes is a package of its own, which that
-/// command leaves alone.
-pub fn radio_pkg() -> &'static str {
-    if foreign_backend() {
-        "radio backend"
-    } else {
-        "Wi-Fi driver package"
-    }
-}
-
-/// And how to update it.
-pub fn radio_update() -> String {
-    if !foreign_backend() {
-        return "Update it with: omdrop install-driver".to_string();
-    }
-    let backend = probe_field("backend");
-    let named = if backend.is_empty() {
-        String::new()
-    } else {
-        format!(" ({backend})")
-    };
-    format!("Update the package that provides it{named}: omdrop install-driver leaves it alone.")
 }
 
 /// An installed package's version, from pacman.
@@ -385,8 +253,10 @@ fn installed_pkg(name: &str) -> Option<String> {
     if code != 0 {
         return None;
     }
-    let text = crate::util::strip_trailing_newlines(&String::from_utf8_lossy(&out)).to_string();
-    Some(text.rsplit(' ').next().unwrap_or_default().to_string())
+    String::from_utf8_lossy(&out)
+        .split_whitespace()
+        .nth(1)
+        .map(str::to_owned)
 }
 
 /// The version of `name` the sync databases on disk offer, from `pacman -Si`
@@ -420,10 +290,8 @@ pub fn version_lt(a: &str, b: &str) -> bool {
     vercmp(a, b).is_lt()
 }
 
-/// pacman's version order (libalpm's `alpm_pkg_vercmp`), here rather than by
-/// running `vercmp`: Debian and Ubuntu have no `vercmp`, and treating its
-/// absence as "not older" let any backend contract through the identity
-/// check there.
+/// pacman's version order (libalpm's `alpm_pkg_vercmp`) without depending
+/// on the `vercmp` executable.
 fn vercmp(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
@@ -526,12 +394,6 @@ fn rpmvercmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Whether the installed driver is at least the one this release pins.
-/// Read from pacman, because a helper fix is invisible from outside it.
-pub fn driver_current() -> bool {
-    installed_pkg(DRIVER_PKG).is_some_and(|v| vercmp(&v, DRIVER_VERSION).is_ge())
-}
-
 /// Whether omdrop-awdl says the running kernel's own brcmfmac supplies
 /// AWDL (its probe's `module` is `kernel`). Its DKMS build stands aside for
 /// such a kernel, so the package brings only userspace. Never inferred here
@@ -547,121 +409,33 @@ fn awdl_native() -> bool {
 /// and saying the Wi-Fi driver is old would send someone after a module
 /// that is not in use.
 fn driver_outdated() -> Option<(String, String)> {
-    if driver_current() {
+    let installed = installed_pkg(DRIVER_PKG);
+    if installed
+        .as_deref()
+        .is_some_and(|v| !version_lt(v, DRIVER_VERSION))
+    {
         return None;
     }
-    let installed = installed_pkg(DRIVER_PKG).unwrap_or_default();
+    let installed = installed.as_deref().unwrap_or("none");
     let say = if awdl_native() {
         format!(
-            "AirDrop's helpers (omdrop-awdl {}) are older than the {DRIVER_VERSION} this version of Omdrop needs. This kernel's own Wi-Fi driver does AirDrop, so updating them builds no driver. Update them with: omdrop install-driver",
-            or_none(&installed)
+            "AirDrop's helpers (omdrop-awdl {installed}) are older than the {DRIVER_VERSION} this version of Omdrop needs. This kernel's own Wi-Fi driver does AirDrop, so updating them builds no driver. Update them with: omdrop install-driver"
         )
     } else {
         format!(
-            "The Wi-Fi driver is older than the {DRIVER_VERSION} this version of Omdrop needs (installed: {}). Update it with: omdrop install-driver",
-            or_none(&installed)
+            "The Wi-Fi driver is older than the {DRIVER_VERSION} this version of Omdrop needs (installed: {installed}). Update it with: omdrop install-driver"
         )
     };
     Some(("driver".to_string(), say))
 }
 
-const CORE_PKG: &str = "omdrop-core";
-
-/// The omdrop-core the plugin carries, as core/PKGBUILD's pkgver-pkgrel:
-/// core/ bumps one of them whenever it changes in a release, so an older
-/// installed package is one built from an older plugin.
-fn core_wanted(plugin: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(plugin.join("core/PKGBUILD")).ok()?;
-    let field = |key: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key))
-            .filter(|v| !v.is_empty())
-    };
-    Some(format!("{}-{}", field("pkgver=")?, field("pkgrel=")?))
-}
-
-/// Where `omdrop install-core` installs: Apple's Broadcom Wi-Fi (omdrop-awdl),
-/// or any backend whose probe reports contract v1 hooks, on hardware the
-/// backend says it can drive.
-fn core_supported() -> bool {
-    match radio_probe() {
-        Probe::None => apple_broadcom_wifi(),
-        Probe::Answer(_) => {
-            (probe_field("backend") == "awdl" || probe_field("hooks") == "1")
-                && probe_field("hardware") != "false"
-        }
-        _ => false,
-    }
-}
-
-/// Optional updates, never blockers: an installed omdrop-core older than
-/// the one the plugin carries. The plugin's bash offers the first install.
-pub fn core_offers() -> Vec<(String, String)> {
-    let Some(want) = ctx().plugin_dir().and_then(core_wanted) else {
-        return Vec::new();
-    };
-    let Some(have) = installed_pkg(CORE_PKG) else {
-        return Vec::new();
-    };
-    if vercmp(&have, &want).is_lt() && core_supported() {
-        return vec![(
-            "core".to_string(),
-            format!(
-                "omdrop-core {have} is older than the {want} this plugin carries. Update it with: omdrop install-core"
-            ),
-        )];
-    }
-    Vec::new()
-}
-
-/// Installing core is the plugin's job, done before core exists, so there
-/// is one installer: the plugin's own. The plugin's bin/omdrop runs
-/// install-core itself and never hands it here; this is for someone who runs
-/// core's binary directly.
-pub fn cmd_install_core() -> i32 {
-    use std::os::unix::process::CommandExt;
-    let Some(plugin) = ctx().plugin_dir() else {
-        die(
-            "omdrop install-core builds omdrop-core from the Omdrop plugin, and no plugin was found.",
-        );
-    };
-    let script = plugin.join("bin/omdrop");
-    let err = Command::new(&script)
-        .arg("install-core")
-        .env("OMDROP_IMPLEMENTATION", "python")
-        .exec();
-    die(format!("could not run {}: {err}", script.display()))
-}
-
-/// Moving the Apple identity off disk needs a driver whose sender follows the
-/// identity contract: an older one finds certificate.pem missing and makes a
-/// self-signed pair under the Apple identity's names. A backend that probes
-/// states the contract it follows (omdrop-awdl's hooks state their package
-/// version); otherwise the driver package's version is the contract.
-pub fn driver_identity_ready() {
-    match radio_probe() {
-        Probe::Hung => die(radio_probe_hung_say()),
-        Probe::Answer(_) => {
-            let installed = probe_field("contract");
-            if installed.is_empty() || vercmp(&installed, DRIVER_IDENTITY_VERSION).is_lt() {
-                die(format!(
-                    "Keeping the identity in 1Password needs a radio backend that follows contract {DRIVER_IDENTITY_VERSION} or newer ({} follows {}).",
-                    probe_field("backend"),
-                    or_none(&installed)
-                ));
-            }
-            return;
-        }
-        Probe::None => {}
-    }
-    let installed = installed_pkg(DRIVER_PKG).unwrap_or_default();
-    let too_old = installed.is_empty() || vercmp(&installed, DRIVER_IDENTITY_VERSION).is_lt();
-    if too_old {
-        die(format!(
-            "Keeping the identity in 1Password needs driver {DRIVER_IDENTITY_VERSION} or newer (installed: {}). Update it with: omdrop install-driver",
-            or_none(&installed)
-        ));
-    }
+fn missing_driver_hooks() -> (String, String) {
+    (
+        "driver".to_string(),
+        format!(
+            "AirDrop's version {HOOKS_VERSION} radio hooks are missing or not working. Install or repair them with: omdrop install-driver"
+        ),
+    )
 }
 
 fn service_missing() -> Option<(String, String)> {
@@ -699,63 +473,29 @@ fn backend_hardware_missing() -> Vec<(String, String)> {
 pub fn prereqs_missing() -> Vec<(String, String)> {
     let mut missing = Vec::new();
     match radio_probe() {
-        // A backend that does not answer is alone: install-driver refuses to
-        // run for it, so a library item would offer the panel's button for
-        // nothing.
-        Probe::Hung => {
-            missing.push(("backend".to_string(), radio_probe_hung_say()));
-            return missing;
-        }
-        Probe::Answer(_) => {
-            // Hardware the backend cannot drive is, again, first and alone.
-            if probe_field("hardware") == "false" {
-                missing.extend(backend_hardware_missing());
-                return missing;
+        Probe::Hung => return vec![("backend".to_string(), radio_probe_hung_say())],
+        Probe::Answer(probe) => {
+            if probe.get("hardware") == Some(&Value::Bool(false)) {
+                return backend_hardware_missing();
             }
-            if !backend_contract_ok() {
-                missing.push(("backend".to_string(), backend_contract_say()));
-            }
-            // omdrop-awdl's hooks report what they see; how old the driver
-            // package is, against this release's pin, is Omdrop's to say. It
-            // comes as Omdrop's own `driver` item, so the panel offers its
-            // button: the probe's items still have reserved IDs renamed.
-            if awdl_backend() {
+            if !hooks_supported(probe) {
+                if !awdl_backend() {
+                    // install-driver cannot repair this backend's hooks.
+                    return vec![("backend".to_string(), backend_hooks_say())];
+                }
+                missing.push(missing_driver_hooks());
+            } else if awdl_backend() {
+                // The probe cannot tell whether its own package is current.
                 missing.extend(driver_outdated());
             }
             missing.extend(probe_missing());
-            if !receiver_libs_installed() {
-                missing.push((
-                    "library".to_string(),
-                    format!("Packages the receiver needs ({RECEIVER_PKGS}) are not installed. The button below installs them."),
-                ));
-            }
-            missing.extend(service_missing());
-            missing.extend(firewall_item());
-            return missing;
         }
-        Probe::None => {}
-    }
-    // First, and alone: nothing else on this list can be fixed here.
-    if !apple_broadcom_wifi() {
-        missing.push(("hardware".to_string(), no_apple_broadcom_say().to_string()));
-        return missing;
-    }
-    if !receiver_libs_installed() {
-        missing.push((
-            "library".to_string(),
-            format!("Packages the receiver needs ({RECEIVER_PKGS}) are not installed. The button below installs them along with the driver."),
-        ));
-    }
-    if !is_executable(&ctx().discoverable) {
-        missing.push((
-            "driver".to_string(),
-            "The Wi-Fi driver that makes this computer visible to Apple devices is not installed. It has to be installed as an administrator.".to_string(),
-        ));
-    } else if !Path::new("/sys/class/net/awdl0").exists() {
-        missing.push((
-            "radio".to_string(),
-            "The driver is installed but its Apple-compatible radio is not running yet, so nobody can see this computer. Restarting usually brings it up.".to_string(),
-        ));
+        Probe::None => {
+            if !apple_broadcom_wifi() {
+                return vec![("hardware".to_string(), no_apple_broadcom_say().to_string())];
+            }
+            missing.push(missing_driver_hooks());
+        }
     }
     missing.extend(service_missing());
     missing.extend(firewall_item());
@@ -776,20 +516,16 @@ fn rows(v: &[(String, String)]) -> Vec<Missing<'_>> {
 struct Doctor<'a> {
     ready: bool,
     missing: Vec<Missing<'a>>,
-    offers: Vec<Missing<'a>>,
 }
 
 /// The panel's version of `setup`'s answer: --json so the widget can render
 /// the first blocking sentence and know whether it can offer the fix.
-/// `offers` are optional and never make it unready.
 pub fn cmd_doctor(args: &[String]) -> i32 {
     let missing = prereqs_missing();
-    let offers = core_offers();
     if args.first().is_some_and(|a| a == "--json") {
         let d = Doctor {
             ready: missing.is_empty(),
             missing: rows(&missing),
-            offers: rows(&offers),
         };
         outln!("{}", py_json(&d));
         return 0;
@@ -799,12 +535,6 @@ pub fn cmd_doctor(args: &[String]) -> i32 {
     } else {
         outln!("Not ready to receive yet:");
         for (_, say) in &missing {
-            outln!("  - {say}");
-        }
-    }
-    if !offers.is_empty() {
-        outln!("\nTo do:");
-        for (_, say) in &offers {
             outln!("  - {say}");
         }
     }
@@ -953,40 +683,35 @@ pub fn cmd_firewall(args: &[String]) -> i32 {
     }
 }
 
-/// The script install-driver shows or runs: the receiver's packages from the
-/// official repositories by exact name, the driver from a repository when
-/// one carries it, else built from the pinned commit, and the firewall rule
-/// in the same terminal so sudo reuses the authentication.
-pub fn build_script(
-    self_q: &str,
-    libs_missing: bool,
-    driver_needed: bool,
-    repo_has_driver: bool,
-    ufw: bool,
-) -> String {
-    let src = format!(
-        "{}/omdrop/omdrop-awdl",
-        crate::util::env_nonempty("XDG_CACHE_HOME").unwrap_or_else(|| format!("{}/.cache", home()))
-    );
+#[derive(Clone, Copy)]
+enum DriverSource {
+    Repository,
+    /// A current package without working hooks needs a real reinstall,
+    /// which `pacman --needed` would skip.
+    Reinstall,
+    Pinned,
+}
+
+/// Install the driver and then the firewall rule in the same terminal so
+/// sudo reuses the authentication.
+fn build_script(self_q: &str, source: DriverSource, ufw: bool) -> String {
     let mut build = String::from("set -e");
-    if libs_missing {
-        // --needed leaves an installed copy alone; --asdeps because it is
-        // there for Omdrop, not something the user asked for by name.
-        build.push_str(&format!(
-            "\nsudo pacman -S --needed --asdeps {RECEIVER_PKGS}"
-        ));
-    }
-    if driver_needed {
-        if repo_has_driver {
+    match source {
+        DriverSource::Repository => {
             build.push_str(&format!(
                 "\nsudo pacman -S --needed --noconfirm {DRIVER_PKG}"
             ));
-        } else {
-            // Into the cache directory, not a temp dir: the person keeps the
-            // source they built as root, /tmp is RAM on this hardware, and a
-            // later version is a pull rather than a fresh clone.
+        }
+        DriverSource::Reinstall => {
+            build.push_str(&format!("\nsudo pacman -S --noconfirm {DRIVER_PKG}"));
+        }
+        DriverSource::Pinned => {
+            // Keep the checkout for later updates; /tmp is RAM on this hardware.
+            let cache =
+                env_nonempty("XDG_CACHE_HOME").unwrap_or_else(|| format!("{}/.cache", home()));
+            let src = shell_quote(&format!("{cache}/omdrop/omdrop-awdl"));
             build.push_str(&format!(
-                "\nmkdir -p \"$(dirname '{src}')\"\nif [ -d '{src}/.git' ]; then\n  git -C '{src}' fetch --quiet origin\nelse\n  git clone --quiet {DRIVER_REPO} '{src}'\nfi\necho 'Building driver commit {DRIVER_COMMIT}'\ngit -C '{src}' checkout --detach 59090897cc36ba16cb884efd64db15115b7a0320 && makepkg --dir '{src}' -si"
+                "\nmkdir -p \"$(dirname {src})\"\nif [ -d {src}/.git ]; then\n  git -C {src} fetch --quiet origin\nelse\n  git clone --quiet {DRIVER_REPO} {src}\nfi\necho 'Building driver commit {DRIVER_COMMIT}'\ngit -C {src} checkout --detach 59090897cc36ba16cb884efd64db15115b7a0320 && makepkg --dir {src} -si || exit $?"
             ));
         }
     }
@@ -1001,58 +726,62 @@ pub fn build_script(
 /// user's own sudo prompt, all output visible -- not pkexec'ing a build
 /// script out of a plugin clone, which would be root running user-writable code.
 pub fn cmd_install_driver() -> i32 {
-    let c = ctx();
-    let self_q = shell_quote(&c.command_path().to_string_lossy());
-    if foreign_backend() {
-        return install_for_backend(&self_q);
-    }
-    // omdrop-awdl's hooks answer for the hardware; nothing is built for a
-    // machine they say their driver cannot drive.
-    let awdl = awdl_backend();
-    if awdl && probe_field("hardware") == "false" {
-        die(backend_hardware_missing().swap_remove(0).1);
-    }
-    let helper = is_executable(&c.discoverable);
-    if helper && driver_current() && receiver_libs_installed() {
-        // The firewall rule is still Omdrop's to add, as install_for_backend
-        // adds it.
-        if firewall_needed() {
-            return install_firewall(&build_script(&self_q, false, false, false, true));
+    let self_q = shell_quote(&ctx().command_path().to_string_lossy());
+    let hooks_ready = match radio_probe() {
+        Probe::Hung => die(radio_probe_hung_say()),
+        Probe::None => {
+            if !apple_broadcom_wifi() {
+                die(no_apple_broadcom_say());
+            }
+            false
         }
-        outln!(
-            "The driver and the Python library the receiver needs are both installed and current. Nothing to do."
-        );
+        Probe::Answer(probe) => {
+            if probe.get("hardware") == Some(&Value::Bool(false)) {
+                die(backend_hardware_missing().swap_remove(0).1);
+            }
+            let supported = hooks_supported(probe);
+            if !awdl_backend() {
+                if !supported {
+                    die(backend_hooks_say());
+                }
+                if firewall_needed() {
+                    return install_firewall(&self_q);
+                }
+                outln!(
+                    "The radio comes from {} {}. Nothing to do.",
+                    probe_field("backend"),
+                    probe_field("version")
+                );
+                return 0;
+            }
+            supported
+        }
+    };
+    let current = installed_pkg(DRIVER_PKG).is_some_and(|v| !version_lt(&v, DRIVER_VERSION));
+    if current && hooks_ready {
+        if firewall_needed() {
+            return install_firewall(&self_q);
+        }
+        outln!("The driver is installed and current. Nothing to do.");
         return 0;
     }
-    if !awdl && !apple_broadcom_wifi() {
-        die(no_apple_broadcom_say());
-    }
-    let libs_missing = !receiver_libs_installed();
-    let driver_needed = !helper || !driver_current();
-    // `pacman -Si` reads the sync databases already on disk and deliberately
-    // does not refresh them: -Sy alone is how partial upgrades happen. So
-    // they can be stale: a repository package older than the pin is not the
-    // driver this version needs, and the pinned commit is built instead.
-    let repo_has_driver = driver_needed
-        && repo_pkg_version(DRIVER_PKG).is_some_and(|v| vercmp(&v, DRIVER_VERSION).is_ge());
-    let build = build_script(
-        &self_q,
-        libs_missing,
-        driver_needed,
-        repo_has_driver,
-        firewall_needed(),
-    );
-    // Say what the script installs. Without a driver update it is only the
-    // receiver's packages (and the firewall rule). On a kernel whose own
-    // driver does AWDL, the package's DKMS build stands aside and what
-    // installs is its userspace: say so, not "patched driver". The intro goes
-    // into the launcher inside single quotes: no apostrophes.
-    let (intro, what) = if !driver_needed {
-        (
-            "Omdrop needs a few packages for its receiver, which requires administrative privilege to install. You will be prompted for your password.",
-            "what the receiver needs",
-        )
-    } else if awdl_native() {
+
+    // Use the sync databases on disk. A partial refresh (-Sy) is unsafe,
+    // and a stale repository may still offer a version below the pin.
+    let source = match repo_pkg_version(DRIVER_PKG) {
+        Some(v) if !version_lt(&v, DRIVER_VERSION) => {
+            if current {
+                DriverSource::Reinstall
+            } else {
+                DriverSource::Repository
+            }
+        }
+        _ => DriverSource::Pinned,
+    };
+    let build = build_script(&self_q, source, firewall_needed());
+    // On a kernel whose own driver does AWDL the package installs only
+    // userspace helpers. The launcher quotes this intro in single quotes.
+    let (intro, what) = if awdl_native() {
         (
             "Omdrop needs a newer omdrop-awdl for its AirDrop helpers. The Wi-Fi driver in this kernel does AirDrop, so no driver is built. Installing requires administrative privilege. You will be prompted for your password.",
             "AirDrop's helpers",
@@ -1074,9 +803,9 @@ pub fn cmd_install_driver() -> i32 {
     launch_install(&build, intro)
 }
 
-/// The driver and the receiver's packages are current: only the firewall
-/// rule remains, run the same way as the driver install.
-fn install_firewall(build: &str) -> i32 {
+/// Only the firewall rule remains, run the same way as the driver install.
+fn install_firewall(self_q: &str) -> i32 {
+    let build = format!("{self_q} firewall install");
     if !have(LAUNCHER) {
         outln!("Add the firewall rule the receiver needs with:");
         outln!("\n{build}\n");
@@ -1084,62 +813,19 @@ fn install_firewall(build: &str) -> i32 {
     }
     outln!("Opening a terminal to add the firewall rule the receiver needs.");
     launch_install(
-        build,
-        "Omdrop needs a firewall rule for its receiver, which requires administrative privilege to add. You will be prompted for your password.",
-    )
-}
-
-/// With a radio backend that probes and is not omdrop-awdl, the radio is
-/// that package's business: it is installed (it answered), and it reports
-/// its own blockers through doctor. What remains is Omdrop's own part, the
-/// receiver's packages and its firewall rule, run the same way as the
-/// driver install.
-fn install_for_backend(self_q: &str) -> i32 {
-    // Without an answer there is no telling whether this backend is one
-    // Omdrop can work with, so nothing is installed for it.
-    if radio_probe_hung() {
-        die(radio_probe_hung_say());
-    }
-    // Omdrop's part is still worth installing; the backend's update is not
-    // something this command can do.
-    if !backend_contract_ok() {
-        errln!("{}", backend_contract_say());
-    }
-    let build = build_script(
-        self_q,
-        !receiver_libs_installed(),
-        false,
-        false,
-        firewall_needed(),
-    );
-    if build == "set -e" {
-        outln!(
-            "The receiver's packages are installed and the radio comes from {} {}. Nothing to do.",
-            probe_field("backend"),
-            probe_field("version")
-        );
-        return 0;
-    }
-    if !have(LAUNCHER) {
-        outln!("Install what the receiver needs with:");
-        outln!("\n{build}\n");
-        return 0;
-    }
-    outln!("Opening a terminal to install what the receiver needs.");
-    launch_install(
         &build,
-        "Omdrop needs a few packages for its receiver, which requires administrative privilege to install. You will be prompted for your password.",
+        "Omdrop needs a firewall rule for its receiver, which requires administrative privilege to add. You will be prompted for your password.",
     )
 }
 
 /// Run an install script in a floating terminal the person watches. A
 /// subshell, so a failed step ends the script and not the terminal, and
-/// tested on its own line, not with `||`: bash ignores `set -e` inside a
+/// tested on its own line, not with `||`: the shell ignores `set -e` inside a
 /// subshell whose status a `||` is testing. Exit 130 skips the launcher's
 /// "Done!", which a failure should not show.
 fn launch_install(build: &str, intro: &str) -> i32 {
     let script = format!(
-        "( {build}\n); rc=$?; if [ $rc -ne 0 ]; then echo; echo \"Installing failed (exit $rc). The messages above say why.\"; read -rsn 1 -p 'Press any key to close...' </dev/tty; echo; exit 130; fi"
+        "( {build}\n); rc=$?; if [ $rc -ne 0 ]; then echo; echo \"Installing failed (exit $rc). The messages above say why.\"; printf 'Press Enter to close...'; read -r reply </dev/tty; exit 130; fi"
     );
     run(LAUNCHER, &[format!("echo '{intro}'; echo; {script}")])
 }
@@ -1157,7 +843,7 @@ mod tests {
             br#"{"backend":"  "}"#,
             br#"{"backend":1}"#,
             br#"["owl"]"#,
-            b"usage: omdrop-discoverable start|stop|status",
+            b"usage: omdrop-radio probe --json",
             br#"{"backend":"owl"} trailing"#,
         ] {
             assert!(parse_probe(no).is_none(), "{}", String::from_utf8_lossy(no));
@@ -1165,13 +851,16 @@ mod tests {
     }
 
     #[test]
-    fn probe_values_print_as_the_plugins_python_prints_them() {
-        assert_eq!(py_str(&Value::from("0.7.0")), "0.7.0");
-        assert_eq!(py_str(&Value::from(true)), "True");
-        assert_eq!(py_str(&Value::from(3)), "3");
-        assert!(!py_truthy(&Value::from("")) && !py_truthy(&Value::from(0)));
-        assert!(!py_truthy(&Value::Null) && !py_truthy(&serde_json::json!([])));
-        assert!(py_truthy(&Value::from("radio")) && py_truthy(&Value::from(7)));
+    fn hook_compatibility_matches_radio_start() {
+        for (probe, supported) in [
+            (r#"{"backend":"kait2en","hooks":1}"#, true),
+            (r#"{"backend":"owl","contract":"0.7.0"}"#, false),
+            (r#"{"backend":"awdl","hooks":"1"}"#, false),
+            (r#"{"backend":"awdl","hooks":2}"#, false),
+        ] {
+            let parsed = parse_probe(probe.as_bytes()).unwrap();
+            assert_eq!(hooks_supported(&parsed), supported, "{probe}");
+        }
     }
 
     #[test]
@@ -1182,7 +871,7 @@ mod tests {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
-        let script = build_script("omdrop", true, true, false, true);
+        let script = build_script("omdrop", DriverSource::Pinned, true);
         assert!(
             script.contains(&format!("checkout --detach {DRIVER_COMMIT} && makepkg")),
             "{script}"
@@ -1196,26 +885,21 @@ mod tests {
     }
 
     #[test]
-    fn packages_come_from_the_official_repositories_and_the_rule_comes_last() {
-        let script = build_script(
-            "/home/u/.config/omarchy/plugins/netmojo.omdrop/bin/omdrop",
-            true,
-            true,
-            true,
-            true,
+    fn repository_driver_precedes_the_firewall_rule() {
+        let script = build_script("/usr/bin/omdrop", DriverSource::Repository, true);
+        assert_eq!(
+            script,
+            "set -e\nsudo pacman -S --needed --noconfirm brcmfmac-awdl-dkms\n/usr/bin/omdrop firewall install"
         );
-        assert!(
-            script
-                .lines()
-                .any(|l| l == "sudo pacman -S --needed --asdeps python-libarchive-c keyutils")
+    }
+
+    #[test]
+    fn repairing_a_current_package_does_not_skip_it() {
+        let script = build_script("/usr/bin/omdrop", DriverSource::Reinstall, false);
+        assert_eq!(
+            script,
+            "set -e\nsudo pacman -S --noconfirm brcmfmac-awdl-dkms"
         );
-        assert!(
-            !script.contains("yay")
-                && !script.contains("paru")
-                && !script.contains("aur.archlinux.org")
-        );
-        assert!(script.find("sudo pacman").unwrap() < script.find("firewall install").unwrap());
-        assert!(!script.contains("makepkg"));
     }
 
     /// Pairs and the order pacman's own `vercmp` gives them: releases, epochs,

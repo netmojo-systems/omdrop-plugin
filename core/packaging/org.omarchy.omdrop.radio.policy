@@ -23,7 +23,7 @@
 -->
 <policyconfig>
   <vendor>Omarchy omdrop</vendor>
-  <vendor_url>https://github.com/netmojo-systems/omdrop-core</vendor_url>
+  <vendor_url>https://github.com/netmojo-systems/omdrop-plugin</vendor_url>
 
   <action id="org.omarchy.omdrop.radio">
     <description>Make this computer visible to nearby Apple devices</description>

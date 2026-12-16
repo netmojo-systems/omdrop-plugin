@@ -8,6 +8,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# Only omdrop-cli's integration tests need an isolated identity subprocess.
+cli-test-fixture = []
+
 [dependencies]
 libc.workspace = true
 serde.workspace = true

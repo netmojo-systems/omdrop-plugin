@@ -8,8 +8,7 @@
 //!
 //! The panel holds no state of its own. It shells out to this command for
 //! every action and reads `omdrop status --json`, `peers --json` and
-//! `peers --json -n --stream`, whose format is unchanged from the bash
-//! version this replaces, as is every subcommand, message and exit status.
+//! `peers --json -n --stream`.
 
 #[macro_use]
 mod util;
@@ -96,8 +95,6 @@ const USAGE: &str = r#"omdrop -- send and receive files with nearby Apple device
                     opens received links on double-click. Safe to run again.
   doctor [--json]   what is still missing before this can receive
   install-driver    build and install the Wi-Fi driver, in a terminal you watch
-  install-core      install omdrop-core, the Rust version of Omdrop, built from
-                    this plugin, in a terminal you watch
   firewall ACTION   install or remove Omdrop's narrow UFW receiver rule
   links ACTION      install or remove the double-click handler for received
                     .url and .webloc links
@@ -150,10 +147,6 @@ fn strings(args: &[OsString]) -> Vec<String> {
 }
 
 fn main() {
-    if let Err(e) = ctx::implementation() {
-        eprintln!("omdrop: {e}");
-        std::process::exit(2);
-    }
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let cmd = argv
         .first()
@@ -187,7 +180,6 @@ fn main() {
         "skill" | "skills" => links::cmd_skill(&s),
         "open-link" => links::cmd_open_link(rest),
         "install-driver" => driver::cmd_install_driver(),
-        "install-core" => driver::cmd_install_core(),
         "firewall" => driver::cmd_firewall(&s),
         "act" => links::cmd_act(rest),
         "watch" => links::cmd_watch(&s),

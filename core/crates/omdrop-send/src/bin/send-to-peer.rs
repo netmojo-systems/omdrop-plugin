@@ -1,12 +1,8 @@
 //! `send-to-peer`: see [`omdrop_send::send_to_peer`].
 
-use omdrop_send::peer_env::{RealEnv, install_signal_handling, prefer_legacy_checked};
+use omdrop_send::peer_env::{RealEnv, install_signal_handling};
 
 fn main() {
-    if let Err(e) = prefer_legacy_checked() {
-        eprintln!("send-to-peer: {e}");
-        std::process::exit(2);
-    }
     // Before any thread exists: the signal watcher must be the only taker.
     install_signal_handling();
     let args: Vec<String> = std::env::args_os()
