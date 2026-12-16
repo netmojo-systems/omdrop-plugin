@@ -242,7 +242,7 @@ exit 0
         self.old_core(owner="omdrop")
         code, out = self.install()
         self.assertEqual(code, 1, out)
-        self.assertIn("comes with the omdrop package", out)
+        self.assertIn("/usr/bin/omdrop setup", out)
         self.assertNotIn("makepkg", out)
 
     def test_a_core_package_from_before_the_move_off_path_is_offered_as_an_update(self):
@@ -544,6 +544,13 @@ exit 0
         result = self.omdrop("install", "--bogus")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("usage: omdrop install [--local-build]", result.stderr)
+
+    def test_install_from_clone_after_packaged_install_points_to_packaged_setup(self):
+        self.env["CORE_OWNER"] = "omdrop"
+        result = self.omdrop("install")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/usr/bin/omdrop setup", result.stderr)
+        self.assertNotIn("makepkg", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

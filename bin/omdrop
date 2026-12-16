@@ -1655,8 +1655,12 @@ cmd_install_core() {
     esac
   done
   local want pkg_want have repo build cache proj_q cache_q pin sha pkg_name pkg_ver url url_q
-  core_packaged \
-    && die "omdrop-core comes with the $OMDROP_PKG package, which updates it with the rest of the system (omarchy update)."
+  if core_packaged; then
+    if [[ "$PROJ" != /usr/share/omdrop ]]; then
+      die "The $OMDROP_PKG package is already installed, but you are running a separate plugin copy ($PROJ). Run /usr/bin/omdrop setup to switch to the packaged plugin."
+    fi
+    die "omdrop-core comes with the $OMDROP_PKG package, which updates it with the rest of the system (omarchy update)."
+  fi
   want=$(core_wanted) \
     || die "This copy of the plugin has no core/ to build omdrop-core from."
   pkg_want=$(pkg_wanted) \

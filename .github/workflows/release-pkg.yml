@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/release-pkg.yml"
+      - "omarchy-pkgs/pkgbuilds/omdrop/**"
   workflow_dispatch:
     inputs:
       tag:
@@ -37,34 +41,39 @@ jobs:
           base-devel git rust openssl polkit systemd iproute2
           bash python python-libarchive-c keyutils dbus
 
-      - name: Checkout tag
+      - name: Checkout source
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
           fetch-depth: 0
 
       - name: Build unified omdrop package
         env:
+          EVENT: ${{ github.event_name }}
           TAG: ${{ inputs.tag || github.ref_name }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || {
-            echo "error: ${TAG} is not a git tag" >&2
-            exit 1
-          }
+          archive_ref="HEAD"
+          if [ "${EVENT}" != "pull_request" ]; then
+            git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || {
+              echo "error: ${TAG} is not a git tag" >&2
+              exit 1
+            }
+            archive_ref="refs/tags/${TAG}"
+          fi
 
           useradd --create-home builder
           mkdir -p /tmp/pkgbuild /tmp/out
           cp omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD omarchy-pkgs/pkgbuilds/omdrop/omdrop.install /tmp/pkgbuild/
 
           pkgver=$(sed -n 's/^pkgver=//p' /tmp/pkgbuild/PKGBUILD)
-          if [ "${TAG}" != "v${pkgver}" ]; then
+          if [ "${EVENT}" != "pull_request" ] && [ "${TAG}" != "v${pkgver}" ]; then
             echo "error: tag ${TAG} does not match PKGBUILD pkgver v${pkgver}" >&2
             exit 1
           fi
 
-          git archive --format=tar.gz --prefix="omdrop-plugin-${pkgver}/" "refs/tags/${TAG}" \
+          git archive --format=tar.gz --prefix="omdrop-plugin-${pkgver}/" "${archive_ref}" \
             > "/tmp/pkgbuild/omdrop-${pkgver}.tar.gz"
           tar_sha=$(sha256sum "/tmp/pkgbuild/omdrop-${pkgver}.tar.gz" | awk '{print $1}')
           sed -i "s/^sha256sums=.*/sha256sums=('${tar_sha}')/" /tmp/pkgbuild/PKGBUILD
@@ -93,6 +102,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:
