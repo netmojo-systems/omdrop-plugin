@@ -37,7 +37,7 @@ jobs:
     steps:
       - name: Install build and runtime dependencies
         run: >-
-          pacman -Syu --noconfirm --needed
+          pacman --disable-sandbox -Syu --noconfirm --needed
           base-devel git rust openssl polkit systemd iproute2
           bash python python-libarchive-c keyutils dbus
 
@@ -54,6 +54,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           archive_ref="HEAD"
           if [ "${EVENT}" != "pull_request" ]; then
             git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || {
