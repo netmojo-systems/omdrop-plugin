@@ -25,7 +25,7 @@ omarchy plugin add https://github.com/netmojo-systems/omdrop-plugin.git
 
 Answer yes when prompted to enable the plugin. The icon (a triangle dropping into a box) appears on the right of the bar.
 
-With a backend that ships contract v1 hooks (`omdrop-awdl` 0.10.0+, `omdrop-kait2en-radio`, `omdrop-bcm4360`, or `omdrop-owl` 0.4.0+), install `omdrop-core` (the Rust implementation) with Omdrop off:
+Then install `omdrop-core` (with Omdrop off):
 
 ```bash
 omdrop install-core
