@@ -239,7 +239,9 @@ exit 0
         self.assertEqual(self.doctor()["offers"], [])
 
     def test_install_core_leaves_a_packaged_core_to_the_package(self):
+        ver, rel = self._pkgbuild_ver()
         self.old_core(owner="omdrop")
+        self.env["PKG_INSTALLED"] = f"{ver}-{rel}"
         code, out = self.install()
         self.assertEqual(code, 1, out)
         self.assertIn("/usr/bin/omdrop setup", out)
@@ -278,7 +280,7 @@ exit 0
         self.assertEqual(len(builds), 1, out)
         self.assertIn("omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD", out)
         self.assertIn("tar -C ", out)
-        self.assertNotIn("git -C ", out)
+        self.assertNotIn("git archive", out)
         self.assertIn('makepkg --dir "$tmp"', builds[0])
         self.assertIn("--install", builds[0])
         # The build tree goes to a private temp dir under the cache, never into the clone.
@@ -548,11 +550,97 @@ exit 0
         self.assertIn("usage: omdrop install [--local-build]", result.stderr)
 
     def test_install_from_clone_after_packaged_install_points_to_packaged_setup(self):
+        ver, rel = self._pkgbuild_ver()
         self.env["CORE_OWNER"] = "omdrop"
+        self.env["PKG_INSTALLED"] = f"{ver}-{rel}"
         result = self.omdrop("install")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("/usr/bin/omdrop setup", result.stderr)
         self.assertNotIn("makepkg", result.stdout + result.stderr)
+
+    def test_install_from_newer_clone_upgrades_packaged_omdrop(self):
+        self.env["CORE_OWNER"] = "omdrop"
+        self.env["PKG_INSTALLED"] = "0.21.0-1"
+        result = self.omdrop("install")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("makepkg", out)
+        self.assertIn("/usr/bin/omdrop setup", out)
+
+    def test_local_build_reinstalls_equal_version_without_needed(self):
+        ver, rel = self._pkgbuild_ver()
+        self.env["CORE_OWNER"] = "omdrop"
+        self.env["PKG_INSTALLED"] = f"{ver}-{rel}"
+        result = self.omdrop("install", "--local-build")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        builds = re.findall(r"^.*\bmakepkg\b.*$", out, re.M)
+        self.assertEqual(len(builds), 1, out)
+        self.assertNotIn("--needed", builds[0])
+
+    def test_local_build_refuses_to_downgrade_newer_packaged_omdrop(self):
+        self.env["CORE_OWNER"] = "omdrop"
+        self.env["PKG_INSTALLED"] = "99.0.0-1"
+        result = self.omdrop("install", "--local-build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/usr/bin/omdrop setup", result.stderr)
+        self.assertNotIn("makepkg", result.stdout + result.stderr)
+
+    def _run_archive_snippet(self, proj: Path, pkgver: str) -> set[str]:
+        import tarfile
+        out_dir = Path(self.tmp.name) / f"archive-{proj.name}"
+        out_dir.mkdir(exist_ok=True)
+        script = f"""set -euo pipefail
+tmp={out_dir}
+if git -C {proj} rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  (cd {proj} && git ls-files -z | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\\0' "$f"; done | tar --null --files-from - --transform="s,^,omdrop-plugin-{pkgver}/," -czf "$tmp/omdrop-{pkgver}.tar.gz")
+else
+  tar -C {proj} --exclude=core/target --exclude='*/__pycache__' --exclude='*.pyc' --transform="s,^,omdrop-plugin-{pkgver}/," -czf "$tmp/omdrop-{pkgver}.tar.gz" manifest.json Panel.qml Radar.qml OmdropIcon.qml EveryBar.js preview.png README.md LICENSE bin share skills docs core
+fi
+"""
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with tarfile.open(out_dir / f"omdrop-{pkgver}.tar.gz", "r:gz") as tf:
+            return set(tf.getnames())
+
+    def test_local_build_git_archive_uses_working_tree_and_excludes_untracked(self):
+        import tarfile
+        proj = Path(self.tmp.name) / "git-checkout"
+        (proj / "docs").mkdir(parents=True)
+        (proj / "README.md").write_text("v1\n")
+        (proj / "docs" / "tracked.md").write_text("tracked\n")
+        subprocess.run(["git", "-C", str(proj), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(proj), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(proj), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(proj), "add", "README.md", "docs/tracked.md"], check=True)
+        subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "init"], check=True)
+        # Uncommitted edit to tracked file + untracked file under docs/.
+        (proj / "README.md").write_text("v2-uncommitted\n")
+        (proj / "docs" / "untracked.md").write_text("do not ship\n")
+
+        names = self._run_archive_snippet(proj, "0.22.0")
+        self.assertIn("omdrop-plugin-0.22.0/README.md", names)
+        self.assertIn("omdrop-plugin-0.22.0/docs/tracked.md", names)
+        self.assertNotIn("omdrop-plugin-0.22.0/docs/untracked.md", names)
+        with tarfile.open(Path(self.tmp.name) / "archive-git-checkout" / "omdrop-0.22.0.tar.gz", "r:gz") as tf:
+            self.assertEqual(tf.extractfile("omdrop-plugin-0.22.0/README.md").read(), b"v2-uncommitted\n")
+
+    def test_local_build_git_free_snapshot_archives_intended_inputs_only(self):
+        proj = Path(self.tmp.name) / "git-free-snapshot"
+        for d in ("bin", "share", "skills", "docs", "core/target"):
+            (proj / d).mkdir(parents=True)
+        for f in ("manifest.json", "Panel.qml", "Radar.qml", "OmdropIcon.qml",
+                  "EveryBar.js", "preview.png", "README.md", "LICENSE",
+                  "bin/omdrop", "share/a", "skills/a", "docs/a", "core/Cargo.toml",
+                  "core/target/junk", "stray-top-level.txt"):
+            (proj / f).write_text("x\n")
+
+        names = self._run_archive_snippet(proj, "0.22.0")
+        self.assertIn("omdrop-plugin-0.22.0/bin/omdrop", names)
+        self.assertIn("omdrop-plugin-0.22.0/docs/a", names)
+        self.assertIn("omdrop-plugin-0.22.0/core/Cargo.toml", names)
+        self.assertNotIn("omdrop-plugin-0.22.0/stray-top-level.txt", names)
+        self.assertNotIn("omdrop-plugin-0.22.0/core/target/junk", names)
 
 
 if __name__ == "__main__":

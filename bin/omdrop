@@ -1655,10 +1655,7 @@ cmd_install_core() {
     esac
   done
   local want pkg_want have repo build cache proj_q cache_q pin sha pkg_name pkg_ver url url_q
-  if core_packaged; then
-    if [[ "$PROJ" != /usr/share/omdrop ]]; then
-      die "The $OMDROP_PKG package is already installed, but you are running a separate plugin copy ($PROJ). Run /usr/bin/omdrop setup to switch to the packaged plugin."
-    fi
+  if core_packaged && [[ "$PROJ" == /usr/share/omdrop ]]; then
     die "omdrop-core comes with the $OMDROP_PKG package, which updates it with the rest of the system (omarchy update)."
   fi
   want=$(core_wanted) \
@@ -1690,8 +1687,19 @@ cmd_install_core() {
   if have=$(pacman -Q "$OMDROP_PKG" 2>/dev/null); then
     have=${have##* }
     if version_ge "$have" "$pkg_want"; then
-      echo "omdrop $have is installed and current. Nothing to do."
-      return 0
+      if [[ "$have" != "$pkg_want" ]]; then
+        if core_packaged; then
+          die "The $OMDROP_PKG package ($have) is already installed and newer than this copy ($pkg_want). Run /usr/bin/omdrop setup to switch to the packaged plugin."
+        fi
+        echo "omdrop $have is installed and current. Nothing to do."
+        return 0
+      elif (( ! local_build )); then
+        if core_packaged; then
+          die "The $OMDROP_PKG package ($have) is already installed and current, but you are running a separate plugin copy ($PROJ). Run /usr/bin/omdrop setup to switch to the packaged plugin."
+        fi
+        echo "omdrop $have is installed and current. Nothing to do."
+        return 0
+      fi
     fi
   fi
   # The programs change under a running window; the new ones start cleanly.
@@ -1727,17 +1735,23 @@ sudo pacman -U --needed \"\$pkg\"
     local pkgver=${pkg_want%-*}
     printf -v proj_q '%q' "$PROJ"
     printf -v cache_q '%q' "$cache"
+    local makepkg_needed=" --needed"
+    (( local_build )) && makepkg_needed=""
     build="set -e
 mkdir -p $cache_q
 tmp=\$(mktemp -d $cache_q/build.XXXXXX)
 chmod 700 \"\$tmp\"
 trap 'rm -rf \"\$tmp\"' EXIT
 cp $proj_q/omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD $proj_q/omarchy-pkgs/pkgbuilds/omdrop/omdrop.install \"\$tmp/\"
-tar -C $proj_q --exclude=.git --exclude=./core/target --transform=\"s,^\\.,omdrop-plugin-${pkgver},\" -czf \"\$tmp/omdrop-${pkgver}.tar.gz\" .
+if git -C $proj_q rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  (cd $proj_q && git ls-files -z | while IFS= read -r -d '' f; do [ -e \"\$f\" ] && printf '%s\\0' \"\$f\"; done | tar --null --files-from - --transform=\"s,^,omdrop-plugin-${pkgver}/,\" -czf \"\$tmp/omdrop-${pkgver}.tar.gz\")
+else
+  tar -C $proj_q --exclude=core/target --exclude='*/__pycache__' --exclude='*.pyc' --transform=\"s,^,omdrop-plugin-${pkgver}/,\" -czf \"\$tmp/omdrop-${pkgver}.tar.gz\" manifest.json Panel.qml Radar.qml OmdropIcon.qml EveryBar.js preview.png README.md LICENSE bin share skills docs core
+fi
 tar_sha=\$(sha256sum \"\$tmp/omdrop-${pkgver}.tar.gz\" | awk '{print \$1}')
 sed -i \"s/^sha256sums=.*/sha256sums=('\$tar_sha')/\" \"\$tmp/PKGBUILD\"
 echo 'Building omdrop $pkg_want from this plugin.'
-BUILDDIR=\"\$tmp/build\" PKGDEST=\"\$tmp/pkg\" makepkg --dir \"\$tmp\" --syncdeps --install --needed --force --nocheck
+BUILDDIR=\"\$tmp/build\" PKGDEST=\"\$tmp/pkg\" makepkg --dir \"\$tmp\" --syncdeps --install${makepkg_needed} --force --nocheck
 /usr/bin/omdrop setup"
   fi
   build="$build
