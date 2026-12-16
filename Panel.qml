@@ -482,7 +482,9 @@ Panel {
   // What the radio side says is wrong, in words rather than a token.
   readonly property string reasonText: {
     switch (blockedReason) {
-    case "no_awdl0":   return "The AWDL interface is missing. The Wi-Fi driver needs loading."
+    // Only a fault in a live window: Wi-Fi off/on or resume removes awdl0, and a start rebuilds it.
+    case "no_awdl0":   return receiving && !busy && !settling
+                              ? "AirDrop's radio interface has gone. Turn Omdrop off and on to rebuild it." : ""
     // The retry advice this used to carry was disproved by five identical
     // failures: parked-with-a-template-loaded cannot be cleared from userspace,
     // so a retry cannot succeed. The CLI's own message names the way out, and
