@@ -2,17 +2,18 @@
 
 AirDrop for [Omarchy](https://omarchy.org), on Macs and PCs. Send and receive files with nearby iPhones, iPads, and Macs, in both Everyone and Contacts Only mode.
 
-![Omdrop: AirDrop for Omarchy, on Macs and PCs. The panel lists nearby devices above a radar of their signal strength.](preview.png)
+![Omdrop: AirDrop for Omarchy, on Macs and PCs. The panel shows the device header and switch, nearby devices above a signal-strength radar, and rows for Received, Visible for, Receive from, and Settings.](preview.png)
 
 ## Requirements
 
 Omdrop needs a radio backend: the package that gives this computer an `awdl0` interface for AWDL, the Wi-Fi link AirDrop runs on. Install one of these:
 
 - **Apple Silicon Macs with Broadcom Wi-Fi (M1 and M2)**: [omdrop-awdl](https://github.com/netmojo-systems/omdrop-awdl), a `brcmfmac` driver that uses the AWDL built into the Wi-Fi firmware. The plugin installs it on first use. See its [Hardware Compatibility](https://github.com/netmojo-systems/omdrop-awdl/blob/main/README.md#hardware-compatibility).
+- **Intel Macs with a T2 chip and Broadcom BCM4364 Wi-Fi (for example, 2018 MacBook Pro)**: [omdrop-kait2en-radio](https://github.com/23rd/omdrop-kait2en-radio), which runs AWDL in `awdl-only` mode through KaiT2en's `t2drop` on a KaiT2en AWDL-capable kernel. Install it before the plugin; it uses `omdrop-core`.
 - **Intel MacBooks with Broadcom BCM4360 Wi-Fi (2013–2017)**: [omdrop-bcm4360](https://github.com/bydash-xyz/omdrop-bcm4360), which runs AWDL in software over Broadcom's `wl` driver. Install it before the plugin. Your Wi-Fi network needs an access point on 5 GHz channel 149, and Wi-Fi moves to it while Omdrop is visible.
 - **PCs with other Wi-Fi cards**: omdrop-owl, from [Owly](https://github.com/t4t5/owly), which runs AWDL in software through Owly's radio service, `owlyd`. Install it before the plugin. Owly's [Supported hardware](https://github.com/t4t5/owly#supported-hardware) table lists the cards that work; on some, Wi-Fi is off while Omdrop is visible.
 
-The two packages conflict, so a computer has one or the other. [docs/radio-backend.md](docs/radio-backend.md) describes what a backend provides.
+Radio backend packages conflict with each other, so a computer has one installed. [docs/radio-backend.md](docs/radio-backend.md) describes what a backend provides.
 
 The bash and Python programs use `tomllib`, built into Python 3.11+, to read TOML configuration; omdrop-core doesn't. On Python 3.10, install `tomli` (`sudo apt install python3-tomli` on Debian/Ubuntu). It must be available to the system `python3` used by the CLI and receiver service, not just a development virtual environment. This supplies the configuration parser; it does not establish full support for other distributions.
 
@@ -42,11 +43,11 @@ omarchy pkg add omdrop      # plain Arch: sudo pacman -S omdrop
 /usr/bin/omdrop setup       # once per user: adds the widget to the bar
 ```
 
-The package puts the plugin in `/usr/share/omdrop`, and `setup` links it into `~/.config/omarchy/plugins`. Run it as `/usr/bin/omdrop` the first time: if you installed Omdrop before with `omarchy plugin add`, a plain `omdrop` may still run that copy, from `~/.local/bin`. `setup` asks before replacing that copy, and moves it to the trash rather than deleting it, so you can restore it from Files. Without `gio`, or if the trash refuses it, it goes to a hidden `.netmojo.omdrop.replaced-<date>` directory beside it instead, and `setup` says where. Afterwards `omdrop` runs the package. The radio still comes from its own package: `brcmfmac-awdl-dkms` on an Apple Silicon Mac, `omdrop-bcm4360` on an Intel MacBook, `omdrop-owl` on other Wi-Fi cards.
+The package puts the plugin in `/usr/share/omdrop`, and `setup` links it into `~/.config/omarchy/plugins`. Run it as `/usr/bin/omdrop` the first time: if you installed Omdrop before with `omarchy plugin add`, a plain `omdrop` may still run that copy, from `~/.local/bin`. `setup` asks before replacing that copy, and moves it to the trash rather than deleting it, so you can restore it from Files. Without `gio`, or if the trash refuses it, it goes to a hidden `.netmojo.omdrop.replaced-<date>` directory beside it instead, and `setup` says where. Afterwards `omdrop` runs the package. The radio still comes from its own package: `brcmfmac-awdl-dkms` on an Apple Silicon Mac, `omdrop-kait2en-radio` on an Intel T2 Mac, `omdrop-bcm4360` on an Intel BCM4360 MacBook, or `omdrop-owl` on other Wi-Fi cards.
 
 ### omdrop-core
 
-Omdrop runs as omdrop-core, its Rust version, wherever the radio backend supports it, and as its bash and Python programs on other backends. Today omdrop-core supports omdrop-awdl, omdrop-bcm4360, and omdrop-owl from 0.4.0, which ships omdrop-core's hooks. `setup` and `doctor` offer omdrop-core with omdrop-awdl and omdrop-owl ([#73](https://github.com/netmojo-systems/omdrop-plugin/issues/73)); with an omdrop-owl older than 0.4.0, update it first.
+Omdrop runs as omdrop-core, its Rust version, wherever the radio backend ships contract v1 hooks (`/usr/lib/omdrop/radio/`), and as its bash and Python programs on other backends. Today that includes omdrop-awdl (0.10.0 and later), omdrop-kait2en-radio, omdrop-bcm4360, and omdrop-owl from 0.4.0. `setup`, `doctor`, and `install-core` offer omdrop-core with omdrop-awdl and any backend whose probe reports contract v1 hooks ([#73](https://github.com/netmojo-systems/omdrop-plugin/issues/73), [#169](https://github.com/netmojo-systems/omdrop-plugin/pull/169)); with an omdrop-owl older than 0.4.0, update it first.
 
 With a supported backend, `omdrop setup` and `omdrop doctor` offer omdrop-core. Install it with Omdrop off:
 
@@ -56,7 +57,7 @@ omdrop install-core
 
 It first puts the plugin's `omdrop` command at `~/.local/bin/omdrop` if it isn't there, following the same rules as `omdrop setup`, so you keep the command even if the install fails. It then opens a terminal that asks for your password and installs the `omdrop-core` package: from your package repositories when they carry the version this release needs, and otherwise built from the plugin's `core/`. With any other backend, it refuses and installs nothing.
 
-- Once omdrop-core is installed and at least the version this release needs, and the radio backend ships omdrop-core's hooks (omdrop-awdl 0.10.0 and later), the plugin's `omdrop` hands every command to it, including the panel's. omdrop-core's own `omdrop` sits at `/usr/lib/omdrop-core/omdrop`, off your `PATH`, so every command goes through the plugin's.
+- Once omdrop-core is installed and at least the version this release needs, and the radio backend ships omdrop-core's hooks (for example, omdrop-awdl 0.10.0 and later), the plugin's `omdrop` hands every command to it, including the panel's. omdrop-core's own `omdrop` sits at `/usr/lib/omdrop-core/omdrop`, off your `PATH`, so every command goes through the plugin's.
 - With a backend that has no hooks, omdrop-core gets no commands. On a Mac, `omdrop doctor` says to update the driver with `omdrop install-driver`.
 - An older omdrop-core gets no commands: the bash and Python programs run instead, and `omdrop doctor` says how to update it.
 - Without omdrop-core, the bash and Python programs run, and everything above works the same.
@@ -139,6 +140,8 @@ omdrop on -c 10m                  # Contacts Only, for 10 minutes
 omdrop on once                    # until one file arrives
 omdrop off                        # refuses while a send is running; --force stops anyway
 omdrop status
+omdrop received                   # five newest files received since login (omdrop-core)
+omdrop doctor                     # check backend, firewall, and setup readiness
 omdrop name "Study Mac"
 omdrop dir ~/Drops
 omdrop limit 30                   # largest transfer, as % of free disk space
@@ -150,11 +153,11 @@ omdrop send --wait 120 ~/photo.jpg iPhone
 omdrop send --verbose ~/photo.jpg # protocol log, for bug reports
 ```
 
-`start`, `stop`, `list`, and `vis` are aliases for `on`, `off`, `peers`, and `visibility`. Run `omdrop help` for the rest.
+`start`, `stop`, `list`, and `vis`/`viz` are aliases for `on`, `off`, `peers`, and `visibility`. Run `omdrop help` for the rest.
 
 `omdrop send` accepts `http` and `https` links, including several links in one transfer. A `.webloc` or `.url` file containing a web link is sent as that link so the recipient can open it in a browser, rather than as a downloaded shortcut. Other shortcut files remain files. Send links and files separately. omdrop-core's own sender sends links. Without omdrop-core, the radio backend's sender sends them; if it lacks link support, update the radio backend: `omdrop install-driver` on a Mac, or the backend's own package on a PC.
 
-For a named recipient, `omdrop send` searches for up to two minutes and reports devices as they answer. If Omdrop is off, it turns Omdrop on for the usual 10-minute window first; a send without a name needs Omdrop on already. Names match without regard to case.
+For a named recipient, `omdrop send` searches for up to two minutes and reports devices as they answer. If Omdrop is off, it turns Omdrop on for the usual 10-minute window first (and undoes that start if cancelled before it finishes); a send without a name needs Omdrop on already. Names match without regard to case.
 
 With omdrop-core, when the sender is omdrop-core's own or omdrop-awdl 0.10.1 or newer, the first device whose whole name matches is chosen as soon as it answers. omdrop-core then stops the rest of the lookup and sends to that device, so a slower device with the same name is not considered. Those senders keep every device on one line of its own, so a name can't forge another device's row.
 
@@ -254,7 +257,7 @@ The radio helper, `/usr/lib/omdrop/omdrop-discoverable`, runs as root through `p
 
 With omdrop-core installed, its root helper, `/usr/lib/omdrop-core/omdrop-radio`, runs as root instead, through polkit action `org.omarchy.omdrop.radio`, with the same password rules. It runs the radio backend's hooks in `/usr/lib/omdrop/radio/`, and the backend's `omdrop-discoverable` when there are none.
 
-The receiver runs as you, so received files are yours. It closes any connection that did not arrive on `awdl0`, before TLS, so it refuses other networks even without the firewall rule. The firewall rule is added with `sudo ufw` in the install terminal, which normally reuses that terminal's earlier authentication. If UFW drops incoming traffic and no rule lets the receiver's through, for example because UFW was turned on after Omdrop was installed, `omdrop doctor` and the panel say so, and the panel's button adds the rule. They read `/etc/default/ufw` and `/etc/ufw/user6.rules` to tell, which needs no root.
+The receiver runs as you, so received files are yours. It closes any connection that did not arrive on `awdl0`, before TLS, so it refuses other networks even without the firewall rule. The firewall rule is added with `sudo ufw` in the install terminal, which normally reuses that terminal's earlier authentication. If UFW drops incoming traffic and no rule lets the receiver's through, for example because UFW was turned on after Omdrop was installed, `omdrop doctor` and the panel say so, and the panel's button adds the rule. They read `/etc/default/ufw`, `/etc/ufw/ufw.conf`, and `/etc/ufw/user6.rules` to tell, which needs no root.
 
 The AirDrop identity is kept in `~/.omdrop/keys`, or in 1Password; see [Your AirDrop identity](#your-airdrop-identity). If `~/.opendrop/keys` exists and `~/.omdrop` doesn't, Omdrop copies it there once and leaves the original in place for OpenDrop.
 
@@ -269,7 +272,7 @@ omdrop skill remove
 omdrop identity lock                # clear a cached identity
 omarchy plugin remove netmojo.omdrop
 sudo pacman -R omdrop-core          # omdrop-core, if installed
-sudo pacman -R brcmfmac-awdl-dkms   # the radio backend on an Apple Silicon Mac; omdrop-bcm4360 on an Intel MacBook, omdrop-owl on a PC
+sudo pacman -R brcmfmac-awdl-dkms   # the radio backend: brcmfmac-awdl-dkms (Apple Silicon), omdrop-kait2en-radio (Intel T2), omdrop-bcm4360 (Intel BCM4360), or omdrop-owl (PC)
 rm -rf ~/.omdrop                    # this computer's AirDrop identity
 ```
 

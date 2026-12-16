@@ -15,7 +15,7 @@ Omdrop is moving from bash and Python to Rust. **All new development goes into t
 
 The panel (`Panel.qml` and the other QML files), the agent skill (`skills/`) and the link handler belong to the plugin only; they have no Rust counterpart.
 
-Omdrop runs the Rust version wherever the radio backend supports it, and the bash and Python programs elsewhere. Today that is omdrop-awdl, omdrop-bcm4360, and omdrop-owl (from [Owly](https://github.com/t4t5/owly)) from 0.4.0, which ships core's hooks. `setup` and `doctor` offer core with omdrop-awdl and with any other backend that has its hooks (`core_supported` in `bin/omdrop` and `core/crates/omdrop-cli/src/driver.rs`, #73). With a supported backend, `omdrop setup` and `omdrop doctor` offer core, `omdrop install-core` installs it, and the plugin then hands it every command.
+Omdrop runs the Rust version wherever the radio backend supports it, and the bash and Python programs elsewhere. Today that is omdrop-awdl (0.10.0+), omdrop-kait2en-radio, omdrop-bcm4360, and omdrop-owl (from [Owly](https://github.com/t4t5/owly)) from 0.4.0, all of which ship core's hooks. `setup`, `doctor`, and `install-core` offer core with omdrop-awdl and with any other backend that has contract v1 hooks (`core_supported` in `bin/omdrop` and `core/crates/omdrop-cli/src/driver.rs`, #73, #169). With a supported backend, `omdrop setup` and `omdrop doctor` offer core, `omdrop install-core` installs it, and the plugin then hands it every command.
 
 Epic #73 tracks the migration. Rust becomes the only implementation in 1.0.0, once this plugin, omdrop-awdl and omdrop-owl all run on it.
 
@@ -30,7 +30,7 @@ Epic #73 tracks the migration. Rust becomes the only implementation in 1.0.0, on
 - **Bump `core/PKGBUILD`'s `pkgver` or `pkgrel` in any release that changes `core/`.** It is how `install-core` and `doctor` tell an installed core is older than the plugin's.
 - **Raise `CORE_MIN` in `bin/omdrop` when the plugin starts relying on something new in core,** together with a `pkgver` bump in `core/PKGBUILD` and `core/Cargo.toml`. Core reports only its `pkgver`, so a `pkgrel` bump can't be required.
 - **Pin the omdrop-awdl driver in both stacks at once:** `DRIVER_COMMIT`, `DRIVER_VERSION` and the literal commit in the build script, in `bin/omdrop` and in `core/crates/omdrop-cli/src/driver.rs`. Core runs `install-driver`, so a new pin also needs a core `pkgver` bump and `CORE_MIN` raised to it.
-- **Radio backends talk to core through hooks**, described in `core/docs/backend-contract.md`. Hooks ship with the backend (omdrop-awdl, omdrop-owl), not with core. A change to the contract affects every backend, so propose it in an issue first.
+- **Radio backends talk to core through hooks**, described in `core/docs/backend-contract.md`. Hooks ship with the backend (omdrop-awdl, omdrop-kait2en-radio, omdrop-bcm4360, omdrop-owl), not with core. A change to the contract affects every backend, so propose it in an issue first.
 
 ## Safety
 
