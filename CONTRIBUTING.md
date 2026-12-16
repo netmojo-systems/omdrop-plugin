@@ -17,10 +17,10 @@ Describe what the change does, then provide each of the following that applies.
 Paste the whole output of this command. It reports the computer's model, Wi-Fi chip, kernel, radio backend, Omdrop's version and readiness, the identity in use, the Wi-Fi firmware, and `awdl0`. omdrop-awdl's hardware-report form asks for the same details.
 
 ```bash
-{ tr -d '\0' < /proc/device-tree/model 2>/dev/null || cat /sys/class/dmi/id/product_name; echo; lspci -nn | grep -i network; uname -r; pacman -Q brcmfmac-awdl-dkms omdrop-kait2en-radio omdrop-bcm4360 omdrop-owl; omdrop --version; omdrop doctor --json; omdrop identity; journalctl -k -b | grep -m1 'brcmfmac.*Firmware:'; ip -br link show awdl0; } 2>&1
+{ tr -d '\0' < /proc/device-tree/model 2>/dev/null || cat /sys/class/dmi/id/product_name; echo; lspci -nn | grep -i network; uname -r; pacman -Q omdrop brcmfmac-awdl-dkms omdrop-kait2en-radio omdrop-bcm4360 omdrop-owl; omdrop --version; omdrop doctor --json; omdrop identity; journalctl -k -b | grep -m1 'brcmfmac.*Firmware:'; ip -br link show awdl0; } 2>&1
 ```
 
-The radio backend packages you don't use are reported as not found; that's expected.
+Expect “not found” for the radio backends you don't use.
 
 Also give:
 
@@ -41,31 +41,25 @@ If the change affects how Omdrop talks to an Apple device, show the behaviour be
 
 ### Tests
 
-- Run `python3 -m unittest discover -s tests` on current `main` and on your branch. Report both counts.
+- Run the checks below on your branch and the corresponding tests on current `main`. Report both counts.
 - Name every test that fails, and say whether it also fails on `main`.
 - Add a regression test that fails without your change and passes with it. Use real sockets and real TLS where the existing tests do. A test must not depend on the machine it runs on.
-- With omdrop-core installed (`/usr/lib/omdrop-core/omdrop`), `bin/omdrop` hands every command to it, so the command-line tests then exercise core. Run them with `OMDROP_IMPLEMENTATION=python` to test the bash script.
 
-### omdrop-core
-
-`core/` holds omdrop-core, the same programs in Rust, as one Cargo workspace. Omdrop runs it wherever the radio backend ships contract v1 hooks (`/usr/lib/omdrop/radio/`); today that is omdrop-awdl (0.10.0+), omdrop-kait2en-radio, omdrop-bcm4360, and omdrop-owl from 0.4.0. `setup`, `doctor`, and `install-core` offer it with omdrop-awdl and any backend whose probe reports `"hooks": 1` on supported hardware (#73, #169). Other backends run the bash and Python programs. Core builds and installs as its own package; nothing in it runs from the plugin's clone. Users install it with `omdrop install-core`, which builds this `core/` with makepkg when no repository carries its version. Its tests run as an ordinary user, never root:
+Run these checks from the repository root as an ordinary user. Only the installer tests need Python.
 
 ```bash
+python3 -m unittest tests/test_install.py
 cd core
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-`core/README.md` covers the programs and how they find each other, and `core/docs/backend-contract.md` the hooks a radio backend provides.
+### Runtime and packaging
 
-`core/PKGBUILD`'s `pkgver` and `pkgrel` are how `omdrop install-core` and `omdrop doctor` tell whether an installed core matches the plugin. Bump one of them in any release that changes `core/`, or users keep the older core.
+The [Rust workspace](core/README.md) provides `/usr/bin/omdrop` and the helpers in `/usr/lib/omdrop-core`. The same package installs the panel and assets in `/usr/share/omdrop`. Keep runtime changes in Rust. `bin/install-omdrop` is a standalone POSIX shell installer for plugin checkouts. To install a package built from your branch, run `./bin/install-omdrop --local-build`.
 
-`bin/omdrop` hands commands only to a core at least `CORE_MIN`, which it reads from the installed core's own `omdrop version` line rather than from pacman. Below that, or when the version can't be read, it runs the bash and Python programs, and `doctor` says the core is too old and names what updates it. When the plugin starts relying on something new in core, raise `CORE_MIN` to that version, and bump `pkgver` in `core/PKGBUILD` and `core/Cargo.toml` together. A `pkgrel` bump alone doesn't change the version core reports.
-
-The omdrop-awdl driver is pinned in both stacks: `DRIVER_COMMIT` and `DRIVER_VERSION` in `bin/omdrop` and in `core/crates/omdrop-cli/src/driver.rs`, each with the commit also written literally in its build script. Change them together, in one commit. Because core runs `omdrop install-driver` once it is installed, a new driver pin also needs a core version bump and `CORE_MIN` raised to it, or an older core keeps building the older driver.
-
-New development goes into `core/` only. The bash and Python programs remain as the fallback for installs without omdrop-core, are not developed further, and will be removed at 1.0.0, so a pull request that changes them will usually be asked to make the change in Rust instead. There are two exceptions. Security fixes for the bash and Python programs are welcome, because installs without omdrop-core still run them. Installing omdrop-core (`omdrop install-core`, and `doctor` offering it) lives in `bin/omdrop`, because it has to run before core exists; core's own `install-core` runs that one.
+All radio backends must provide [version 1 hooks](core/docs/backend-contract.md). Propose contract changes in an issue first: they affect omdrop-awdl, omdrop-kait2en-radio, omdrop-bcm4360, and omdrop-owl.
 
 ### Receiver changes
 

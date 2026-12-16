@@ -6,7 +6,7 @@ AirDrop for [Omarchy](https://omarchy.org), on Macs and PCs. Send and receive fi
 
 ## Requirements
 
-Omdrop needs a radio backend package to provide `awdl0` (AWDL, the Wi-Fi link AirDrop runs on). Backends conflict with each other, so install one for your hardware:
+Omdrop 1.0 requires one radio backend with version 1 hooks to provide `awdl0` (AWDL, the Wi-Fi link AirDrop runs on). Backends conflict with each other, so install one for your hardware:
 
 | Hardware | Radio backend | Notes |
 | --- | --- | --- |
@@ -19,28 +19,48 @@ See [docs/radio-backend.md](docs/radio-backend.md) for what a backend provides. 
 
 ## Install
 
+The `omdrop` package installs the Rust command at `/usr/bin/omdrop`, its helpers in `/usr/lib/omdrop-core`, and the panel in `/usr/share/omdrop`. The plugin no longer runs Python or Bash as an alternative to Rust. Radio backends such as omdrop-awdl still use Python helpers.
+
+### From the plugin
+
 ```bash
 omarchy plugin add https://github.com/netmojo-systems/omdrop-plugin.git
 ```
 
-Answer yes when prompted to enable the plugin. The icon (a triangle dropping into a box) appears on the right of the bar.
+Enable the plugin, open its bar icon, and click **Install Omdrop**. Alternatively, run the installer from the plugin directory:
 
-Then install `omdrop-core` (with Omdrop off):
-
-```bash
-omdrop install-core
+```sh
+cd ~/.config/omarchy/plugins/netmojo.omdrop
+./bin/install-omdrop
 ```
 
-On first use, the panel opens a terminal that asks for your password to install any missing dependencies, and add a firewall rule, if necessary.
+The installer prefers a suitable repository package, then a GitHub release package whose checksum is pinned in this checkout. If neither is available, it builds locally. For a local build, install the build tools with `sudo pacman -S --needed base-devel rust`.
+
+If pacman asks to remove the standalone `omdrop-core` package, answer `y` to switch to `omdrop`, which includes those programs. Declining cancels the installation.
+
+### From a package repository
+
+If your repository carries `omdrop` 1.0, run:
+
+```bash
+omarchy pkg add omdrop      # plain Arch: sudo pacman -S omdrop
+/usr/bin/omdrop setup       # once per user
+```
+
+### Finish setup
+
+The installer runs `/usr/bin/omdrop setup` for you. Use that full path to retry setup so an older `~/.local/bin/omdrop` doesn't run instead. Setup links the packaged panel into `~/.config/omarchy/plugins`. It asks before replacing a plugin checkout and moves it to the trash or, if that fails, to a hidden `.netmojo.omdrop.replaced-<date>` directory beside it.
+
+Run `omdrop doctor` to check the radio and firewall. Follow the panel prompts to install the Apple Silicon driver if needed and allow TCP 8771 on `awdl0` from `fe80::/10` only.
 
 ## Upgrade
 
-```bash
-omarchy plugin update netmojo.omdrop --yes   # fetch the latest release (--yes skips the diff pager)
-omarchy-restart-shell                        # reload the bar panel
-omdrop install-core                          # update omdrop-core if your backend supports it
-omdrop install-driver                        # on Apple Silicon Macs, update the driver if needed
-```
+Turn Omdrop off before updating.
+
+- If your repository carries `omdrop`, update it with the rest of the system.
+- Otherwise, get a fresh checkout of the plugin version you want and run `./bin/install-omdrop` from that checkout. Use `--local-build` to reinstall from your working files even if the same version is installed. It won't downgrade a newer package. The installed panel is a link to packaged assets, not a Git checkout.
+
+Restart the panel with `omarchy-restart-shell`, then run `omdrop doctor`. For omdrop-awdl, run `omdrop install-driver` if prompted. Update other backends through their own packages.
 
 ## Receive files
 
@@ -53,7 +73,7 @@ Click the bar icon to open the panel. The header shows the name Apple devices se
 
 Received files are saved, copied to the clipboard, and announced in a notification; clicking the notification opens the file. Shared links arrive as `.url` or `.webloc` files, and only `http` and `https` links open (other schemes such as `file://` or `smb://` are refused).
 
-With `omdrop-core`:
+Two settings control how transfers arrive:
 
 - **Open links** (`omdrop open-links never|contacts|always`) controls whether received web links also open in your browser automatically: **Never** (default), **Contacts** (verified known senders, even in Everyone mode), or **Always** (anyone nearby while visible to Everyone). Auto-opening is capped at 15 links per minute; with **Ask to receive** on, links open only after you accept.
 - **Ask to receive** (`omdrop receive-mode ask|auto`) plays a chime and shows a notification with **Accept** and **Decline** before saving anything.
@@ -72,7 +92,7 @@ With `omdrop-core`:
 | `x` / `Delete` | Remove a highlighted known sender (asks before removing) |
 | `Escape` | Close the panel |
 
-### Ask to receive details (`omdrop-core`)
+### Ask to receive details
 
 - Only **Accept** accepts. **Decline**, closing the notification, a 45-second timeout, or a notification failure all refuse the transfer. Clicking the notification body does nothing. Check outcomes with `journalctl --user -u airdrop-receiver`.
 - On Omarchy, timed-out or sender-cancelled requests stay on screen with their buttons removed, and notifications appear under Do Not Disturb. Other desktops need `notify-send` (`libnotify`) and a notification daemon with action buttons.
@@ -81,7 +101,7 @@ With `omdrop-core`:
 
 ### Sleep and wake
 
-If the computer sleeps while Omdrop is on, `omdrop-core` restores the window on wake (the Python fallback leaves it off). On a Mac, the radio takes 20 seconds to 2 minutes to return and the panel shows **Waking the radio**. Sleep time doesn't count against a timed window. A window that can't be restored, or whose 1Password identity expired during sleep, turns off.
+If the computer sleeps while Omdrop is on, Omdrop restores the window on wake. On a Mac, the radio takes 20 seconds to 2 minutes to return and the panel shows **Waking the radio**. Sleep time doesn't count against a timed window. A window that can't be restored, or whose 1Password identity expired during sleep, turns off.
 
 </details>
 
@@ -105,7 +125,7 @@ omdrop on -c 10m                  # Contacts Only, for 10 minutes
 omdrop on once                    # until one file arrives
 omdrop off                        # refuses while a send is running; --force stops anyway
 omdrop status
-omdrop received                   # five newest files received since login (omdrop-core)
+omdrop received                   # five newest files received since login
 omdrop doctor                     # check backend, firewall, and setup readiness
 omdrop name "Study Mac"
 omdrop dir ~/Drops
@@ -121,16 +141,16 @@ omdrop skill install              # link the AI agent skill (never installed aut
 
 Aliases: `start` = `on`, `stop` = `off`, `list` = `peers`, `vis`/`viz` = `visibility`. Run `omdrop help` for all commands.
 
-`omdrop send` accepts `http` and `https` links (and `.webloc`/`.url` files containing web links), sent separately from files. For a named recipient, it searches for up to two minutes and turns Omdrop on first if it's off (with `omdrop-core`, cancelling before that start finishes undoes it).
+`omdrop send` accepts `http` and `https` links (and `.webloc`/`.url` files containing web links), sent separately from files. For a named recipient, it searches for up to two minutes and turns Omdrop on first if it's off. Cancelling before that start finishes undoes it.
 
 <details>
 <summary>Lookup rules, progress output, environment variables, and agent skill details</summary>
 
-- **Exact-match selection:** with `omdrop-core` running its own sender or `omdrop-awdl` 0.10.1+, the first device whose whole name matches is chosen as soon as it answers. Partial matches, other senders, and the bash/Python fallback wait for the full lookup (preferring exact matches over substrings, and requiring `--to ADDRESS` if several match). An unfinished lookup sends nothing.
-- **Progress output:** `omdrop-core`'s `omdrop send` writes `\r<sent> / <total> bytes` to stderr (at most every 100 ms and at completion), matching `owly send` for file-manager progress bars.
+- **Exact-match selection:** the bundled sender chooses the first device whose whole name matches as soon as it answers. Partial matches and other senders wait for the full lookup. Use `--to ADDRESS` to distinguish devices with the same name.
+- **Progress output:** `omdrop send` writes `\r<sent> / <total> bytes` to stderr (at most every 100 ms and at completion), matching `owly send` for file-manager progress bars.
 - **`OMDROP_NAME_WAIT`:** sets the discovery timeout in decimal seconds (`1`–`2147483647`, default `120`; stopping lookup processes can take up to 2 s more). `--wait` controls the separate receiver-wake wait after discovery.
 - **`OMDROP_UPLOAD_RTO_CAP=1`:** caps TCP resend backoff during uploads at 1.3 s and gives up after 120 s without acknowledgement (default off; requires Linux 6.15+). `0`, empty, or unset leaves TCP untouched; other values are refused.
-- **`omdrop peers -n`:** `(no response)` means nothing answered on the AirDrop port; `(anonymous)` means the device withheld its name. Pass `--no-wake` to skip the Bluetooth announcement. With `omdrop-core`, learned names are cached for 30 minutes in `$XDG_RUNTIME_DIR/omdrop/peer-names.json`, and concurrent lookups serialize rather than probing in parallel.
+- **`omdrop peers -n`:** `(no response)` means nothing answered on the AirDrop port; `(anonymous)` means the device withheld its name. Pass `--no-wake` to skip the Bluetooth announcement. Omdrop caches learned names for 30 minutes in `$XDG_RUNTIME_DIR/omdrop/peer-names.json` and runs one lookup at a time.
 - **`omdrop skill install` / `remove`:** links `skills/omdrop` into each existing `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.pi/agent/skills` directory. Existing entries are replaced only if they are dangling links or links into a plugin's `skills/omdrop`.
 
 </details>
@@ -202,7 +222,7 @@ Omdrop fetches the identity on `omdrop on` and caches it in kernel memory for 12
 <details>
 <summary>Polkit actions, firewall checks, OpenDrop migration, and debug dumps</summary>
 
-- **Polkit actions:** with `omdrop-core`, `/usr/lib/omdrop-core/omdrop-radio` runs under `org.omarchy.omdrop.radio` and executes backend hooks in `/usr/lib/omdrop/radio/`. Without `omdrop-core`, `/usr/lib/omdrop/omdrop-discoverable` runs under `org.omarchy.omdrop.discover` (`omdrop-awdl`), `io.github.bydash-xyz.omdrop-bcm4360.discover` (`omdrop-bcm4360`), or `io.github.t4t5.omdrop-owl.discover` (`omdrop-owl`).
+- **Polkit action:** `/usr/lib/omdrop-core/omdrop-radio` runs under `org.omarchy.omdrop.radio` and executes backend hooks in `/usr/lib/omdrop/radio/`.
 - **UFW check:** `omdrop doctor` and the panel read `/etc/default/ufw`, `/etc/ufw/ufw.conf`, and `/etc/ufw/user6.rules` without root.
 - **OpenDrop migration:** if `~/.opendrop/keys` exists and `~/.omdrop` doesn't, Omdrop copies it once and leaves `~/.opendrop` untouched.
 - **Debug dumps:** off by default. `omdrop send --verbose` writes redacted dumps (validation records and certificates replaced by their sizes) to `$XDG_RUNTIME_DIR/omdrop/debug`.
@@ -217,7 +237,7 @@ omdrop links remove
 omdrop skill remove
 omdrop identity lock                # clear a cached identity
 omarchy plugin remove netmojo.omdrop
-sudo pacman -R omdrop-core          # if installed
+sudo pacman -R omdrop
 sudo pacman -R brcmfmac-awdl-dkms   # or omdrop-kait2en-radio, omdrop-bcm4360, omdrop-owl
 rm -rf ~/.omdrop                    # this computer's AirDrop identity
 ```
