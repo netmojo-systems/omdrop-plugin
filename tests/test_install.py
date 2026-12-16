@@ -127,6 +127,14 @@ class InstallTests(unittest.TestCase):
         self.assertIn("omdrop off", result.stderr)
         self.assertEqual(self.calls, [])
 
+    def test_active_receiver_with_dangling_old_command_gives_a_usable_stop_command(self):
+        (self.bin / "omdrop").unlink()
+        (self.bin / "omdrop").symlink_to(self.plugin / "bin/omdrop")
+        result = self.install(RECEIVING="1", PATH=str(self.bin), success=False)
+        self.assertIn("systemctl --user stop airdrop-receiver.service", result.stderr)
+        self.assertNotIn("omdrop off", result.stderr)
+        self.assertEqual(self.calls, [])
+
     def test_missing_build_tools_do_not_block_repository_install(self):
         for name in ("dirname", "mkdir", "mktemp", "cp", "sed", "head", "rm"):
             (self.bin / name).symlink_to(f"/usr/bin/{name}")

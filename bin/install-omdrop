@@ -15,7 +15,12 @@ case $#:${1-} in
 esac
 
 if systemctl --user is-active --quiet airdrop-receiver.service; then
-    die 'Omdrop is receiving. Turn it off first (omdrop off), then install again.'
+    if command -v omdrop >/dev/null; then
+        die 'Omdrop is receiving. Turn it off first (omdrop off), then install again.'
+    fi
+    die 'Omdrop is receiving, but the old command is unavailable.
+After transfers finish, stop the receiver with: systemctl --user stop airdrop-receiver.service
+This stops file reception only. Restart the computer to end any remaining radio advertisement before installing again.'
 fi
 if ! command -v pacman >/dev/null || ! command -v vercmp >/dev/null; then
     die 'Installing Omdrop requires pacman and vercmp.'
