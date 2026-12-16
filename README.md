@@ -31,19 +31,7 @@ With a backend that ships contract v1 hooks (`omdrop-awdl` 0.10.0+, `omdrop-kait
 omdrop install-core
 ```
 
-On first use, the panel opens a terminal that asks for your password to install any missing receiver packages, build the Wi-Fi driver on Apple Silicon Macs, and add the UFW rule for TCP 8771 on `awdl0`.
-
-<details>
-<summary>How <code>omdrop</code> selects <code>omdrop-core</code></summary>
-
-- `omdrop` (`~/.local/bin/omdrop`, created by `omdrop setup` or the first `omdrop on`) is always the plugin's entry point. `omdrop-core`'s own binary sits at `/usr/lib/omdrop-core/omdrop`, off `PATH`.
-- When `omdrop-core` is installed and meets this release's minimum version, and the backend ships contract v1 hooks (`/usr/lib/omdrop/radio/`), `omdrop` hands every command to `omdrop-core`.
-- `omdrop setup`, `omdrop doctor`, and `omdrop install-core` offer `omdrop-core` with `omdrop-awdl` and any backend whose probe reports `"hooks": 1` on supported hardware ([#73](https://github.com/netmojo-systems/omdrop-plugin/issues/73), [#169](https://github.com/netmojo-systems/omdrop-plugin/pull/169)). With `omdrop-owl` older than 0.4.0, update it first.
-- Without `omdrop-core` or hooks, or with an older `omdrop-core`, the bash and Python fallback runs and `omdrop doctor` explains how to update.
-- Set `OMDROP_IMPLEMENTATION=python` to force the bash and Python fallback, or `OMDROP_IMPLEMENTATION=rust` to require `omdrop-core`.
-- Run `omdrop --version` to include both plugin and `omdrop-core` versions in bug reports.
-
-</details>
+On first use, the panel opens a terminal that asks for your password to install any missing dependencies, and add a firewall rule, if necessary.
 
 ## Upgrade
 
