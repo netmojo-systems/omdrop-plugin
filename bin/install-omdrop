@@ -1,0 +1,141 @@
+#!/bin/sh
+# Run from a Marketplace copy, as the desktop user. Only pacman needs root.
+set -eu
+
+die() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+local_build=no
+case $#:${1-} in
+    0:) ;;
+    1:--local-build) local_build=yes ;;
+    *) echo 'usage: install-omdrop [--local-build]' >&2; exit 2 ;;
+esac
+
+if systemctl --user is-active --quiet airdrop-receiver.service; then
+    die 'Omdrop is receiving. Turn it off first (omdrop off), then install again.'
+fi
+if ! command -v pacman >/dev/null || ! command -v vercmp >/dev/null; then
+    die 'Installing Omdrop requires pacman and vercmp.'
+fi
+
+root=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
+recipe=omarchy-pkgs/pkgbuilds/omdrop
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/omdrop
+mkdir -p "$cache"
+tmp=$(mktemp -d "$cache/install.XXXXXX")
+trap 'rm -rf -- "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+cd "$tmp"
+
+# Read only the package version, never source a PKGBUILD in this shell.
+cp "$root/$recipe/PKGBUILD" .
+pkgver=$(sed -n 's/^pkgver=\([0-9][0-9.]*\)$/\1/p' PKGBUILD)
+pkgrel=$(sed -n 's/^pkgrel=\([0-9][0-9.]*\)$/\1/p' PKGBUILD)
+if [ -z "$pkgver" ] || [ -z "$pkgrel" ]; then
+    die 'Cannot read the Omdrop package version.'
+fi
+wanted=$pkgver-$pkgrel
+
+current() {
+    [ -n "$1" ] && [ "$(vercmp "$1" "$wanted")" -ge 0 ]
+}
+
+# Use working-tree contents throughout, not a recipe from disk with HEAD's
+# sources. Limit both clones and unpacked snapshots to package inputs. In a
+# clone, also exclude untracked files even when they look like source files.
+archive_sources() (
+    cd "$root"
+    if [ -e .git ]; then
+        git ls-files -z > "$tmp/files"
+    else
+        find . -name target -prune -o -type f -printf '%P\0' > "$tmp/files"
+    fi
+    LC_ALL=C grep -zEx \
+        -e 'manifest\.json|(Panel|Radar|OmdropIcon)\.qml|EveryBar\.js|preview\.png|README\.md|LICENSE' \
+        -e 'docs/(identity-contract|radio-backend)\.md|skills/omdrop/SKILL\.md' \
+        -e 'share/airdrop-receiver\.service|share/sounds/(request|blip|contact-[1-5])\.wav' \
+        -e 'core/Cargo\.(toml|lock)|core/packaging/org\.omarchy\.omdrop\.radio\.policy' \
+        -e 'core/crates/omdrop-[a-z-]+/(Cargo\.toml|(src|tests)/[a-zA-Z0-9_/-]+\.rs)' \
+        -e 'core/crates/omdrop-identity/(certs/(apple-aai2?-ca|apple_root_ca)\.pem|tests/identity-vectors\.json)' \
+        -e 'core/crates/omdrop-receiver/src/media-capabilities\.json' \
+        -e 'core/crates/omdrop-adv/tests/golden/(record-[a-z-]+\.cms|python\.json)' \
+        -e 'core/crates/omdrop-cli/tests/fixtures/gradient\.heic' \
+        -e 'core/crates/omdrop-radio/tests/mock-backend/(hook|omdrop-adv)' \
+        "$tmp/files" > "$tmp/inputs"
+    tar -czf "$tmp/$archive" --transform="s,^,omdrop-plugin-$pkgver/," \
+        --no-recursion --null -T "$tmp/inputs"
+)
+
+build_package() {
+    for tool in makepkg fakeroot cc; do
+        command -v "$tool" >/dev/null ||
+            die "Local builds need $tool. Install the build tools with: sudo pacman -S --needed base-devel rust"
+    done
+    echo "Building omdrop $wanted from this plugin."
+    echo 'Local builds need base-devel. makepkg will offer to install missing dependencies, including Cargo.'
+    cp "$root/$recipe/omdrop.install" .
+    archive=omdrop-$pkgver.tar.gz
+    archive_sources
+    digest=$(sha256sum "$archive")
+    sed -i "s/^sha256sums=.*/sha256sums=('${digest%% *}')/" PKGBUILD
+    # Don't use a shared makepkg cache for a checkout-specific archive.
+    SRCDEST="$tmp" BUILDDIR="$tmp" PKGDEST="$tmp" makepkg --syncdeps --check --install "$@"
+}
+
+release_digest() {
+    pins=$recipe/release-checksums.txt
+    [ -f "$root/$pins" ] || return 0
+    if [ -e "$root/.git" ]; then
+        git -C "$root" ls-files --error-unmatch "$pins" >/dev/null 2>&1 || return 0
+    fi
+    awk -v name="$1" '
+        NF == 2 && $2 == name && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ {print $1; exit}
+    ' "$root/$pins"
+}
+
+install_package() {
+    if installed=$(pacman -Q omdrop 2>/dev/null) && current "${installed##* }"; then
+        if [ "$local_build" = no ]; then
+            echo "$installed is already installed."
+            return
+        fi
+        if [ "$(vercmp "${installed##* }" "$wanted")" -gt 0 ]; then
+            die "Refusing to downgrade $installed to $wanted. Use a newer checkout."
+        fi
+    fi
+    if pacman -Q omdrop-core >/dev/null 2>&1; then
+        echo 'The omdrop package replaces standalone omdrop-core. Answer y to remove omdrop-core if you want to switch.'
+    fi
+    if [ "$local_build" = yes ]; then
+        build_package
+        return
+    fi
+
+    repo=$(LC_ALL=C pacman -Si omdrop 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1)
+    if current "$repo"; then
+        sudo pacman -S --needed omdrop
+        return
+    fi
+
+    package=omdrop-$wanted-$(uname -m).pkg.tar.zst
+    sha=$(release_digest "$package")
+    if [ -z "$sha" ]; then
+        build_package --needed
+        return
+    fi
+
+    echo "Downloading $package..."
+    curl -q -fsSL --proto '=https' -o "$package" \
+        "https://github.com/netmojo-systems/omdrop-plugin/releases/download/v$pkgver/$package"
+    printf '%s  %s\n' "$sha" "$package" | sha256sum -c -
+    sudo pacman -U --needed "$tmp/$package"
+}
+
+install_package
+/usr/bin/omdrop setup
+if [ -L "$HOME/.config/omarchy/plugins/netmojo.omdrop" ]; then
+    echo 'If the bar still shows Install Omdrop, run: omarchy-restart-shell'
+fi

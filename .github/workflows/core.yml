@@ -14,16 +14,15 @@ jobs:
   core:
     runs-on: ubuntu-latest
     # Omarchy is Arch. The tests need openssl (validation records, the
-    # self-signed pair), dbus-daemon (the BlueZ and portal mocks) and python
-    # (the command's tests of the OMDROP_IMPLEMENTATION=python fallback).
-    container: archlinux:latest
+    # self-signed pair) and dbus-daemon (the BlueZ and portal mocks).
+    container: quay.io/archlinux/archlinux:latest
     defaults:
       run:
         working-directory: core
     steps:
       - name: Install dependencies
         working-directory: /
-        run: pacman -Syu --noconfirm --needed git rust openssl dbus python
+        run: pacman -Syu --noconfirm --needed git rust openssl dbus
       - uses: actions/checkout@v7
       - name: Format
         run: cargo fmt --check
@@ -39,7 +38,7 @@ jobs:
     # The oldest Rust that core/Cargo.toml's rust-version claims must build
     # it. A check, not the tests: those run above on the newest Rust.
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    container: quay.io/archlinux/archlinux:latest
     defaults:
       run:
         working-directory: core

@@ -11,15 +11,13 @@ permissions:
 jobs:
   unittest:
     runs-on: ubuntu-latest
-    # Omarchy is Arch: bin/omdrop needs pacman's vercmp, and the receiver needs
-    # python-libarchive-c.
-    container: archlinux:latest
+    # Only the installer test harness needs Python.
+    container: quay.io/archlinux/archlinux:latest
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed git python openssl python-libarchive-c
+        run: pacman -Syu --noconfirm --needed git python tar
       - uses: actions/checkout@v7
       - name: Run tests as a regular user
-        # identity.py refuses to create a self-signed identity as root.
         run: |
           useradd --create-home tester
           chown -R tester .
