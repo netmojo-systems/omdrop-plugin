@@ -46,16 +46,17 @@ class InstallCoreTests(unittest.TestCase):
         tmp = Path(self.tmp.name)
         self.bin = tmp / "bin"
         self.bin.mkdir()
-        # pacman answers from CORE_INSTALLED (pacman -Q), CORE_REPO (pacman
-        # -Si) and CORE_OWNER (pacman -Qqo, the package OMDROP_CORE is
-        # from); unset means absent.
+        # pacman answers from CORE_INSTALLED/PKG_INSTALLED (pacman -Q),
+        # CORE_REPO/PKG_REPO (pacman -Si), and CORE_OWNER (pacman -Qqo).
         self.command("pacman", """#!/bin/sh
 if [ "$1" = -Qqo ]; then [ -n "$CORE_OWNER" ] || exit 1; echo "$CORE_OWNER"; exit 0; fi
-[ "$2" = omdrop-core ] || exit 1
-case "$1" in
-  -Q) [ -n "$CORE_INSTALLED" ] || exit 1; echo "omdrop-core $CORE_INSTALLED" ;;
-  -Si) [ -n "$CORE_REPO" ] || exit 1
+case "$1:$2" in
+  -Q:omdrop-core) [ -n "$CORE_INSTALLED" ] || exit 1; echo "omdrop-core $CORE_INSTALLED" ;;
+  -Si:omdrop-core) [ -n "$CORE_REPO" ] || exit 1
        printf 'Repository      : extra\\nName            : omdrop-core\\nVersion         : %s\\n' "$CORE_REPO" ;;
+  -Q:omdrop) [ -n "$PKG_INSTALLED" ] || exit 1; echo "omdrop $PKG_INSTALLED" ;;
+  -Si:omdrop) [ -n "$PKG_REPO" ] || exit 1
+       printf 'Repository      : extra\\nName            : omdrop\\nVersion         : %s\\n' "$PKG_REPO" ;;
   *) exit 1 ;;
 esac
 """)
@@ -79,7 +80,8 @@ exit 0
         self.backend(None)
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("OMDROP_IMPLEMENTATION", "CORE_INSTALLED", "CORE_REPO",
-                                 "CORE_OWNER", "RECEIVING", "XDG_BIN_HOME")}
+                                 "PKG_INSTALLED", "PKG_REPO", "CORE_OWNER", "RECEIVING",
+                                 "XDG_BIN_HOME")}
         self.env.update(PATH=f"{self.bin}:{self.env['PATH']}",
                         HOME=str(tmp),
                         XDG_CONFIG_HOME=str(tmp / ".config"),
@@ -274,11 +276,13 @@ exit 0
         self.assertEqual(code, 0, out)
         builds = re.findall(r"^.*\bmakepkg\b.*$", out, re.M)
         self.assertEqual(len(builds), 1, out)
-        self.assertIn(f"--dir {ROOT / 'core'} ", builds[0])
+        self.assertIn("omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD", out)
+        self.assertIn('makepkg --dir "$tmp"', builds[0])
         self.assertIn("--install", builds[0])
-        # The build tree goes to the cache, never into the plugin's clone.
-        cache = Path(self.env["XDG_CACHE_HOME"]) / "omdrop" / "omdrop-core"
-        self.assertIn(f"BUILDDIR={cache}/build PKGDEST={cache} ", builds[0])
+        # The build tree goes to a private temp dir under the cache, never into the clone.
+        cache = Path(self.env["XDG_CACHE_HOME"]) / "omdrop"
+        self.assertIn(f"mktemp -d {cache}/build.XXXXXX", out)
+        self.assertIn("/usr/bin/omdrop setup", out)
         self.assertNotIn("pacman -S", out)
 
     def test_it_builds_core_beside_a_backends_hooks(self):
@@ -299,27 +303,46 @@ exit 0
         self.assertIn("makepkg", out)
 
     def test_a_repository_with_this_version_or_newer_is_used_instead(self):
-        for repo in (core_wanted(), "99.0.0-1"):
+        ver, rel = self._pkgbuild_ver()
+        for repo in (f"{ver}-{rel}", "99.0.0-1"):
             with self.subTest(repo=repo):
-                self.env["CORE_REPO"] = repo
+                self.env["PKG_REPO"] = repo
                 code, out = self.install()
                 self.assertEqual(code, 0, out)
-                self.assertRegex(out, r"(?m)^sudo pacman -S --needed omdrop-core$")
+                self.assertRegex(out, r"(?m)^sudo pacman -S --needed omdrop$")
+                self.assertIn("/usr/bin/omdrop setup", out)
                 self.assertNotIn("makepkg", out)
 
     def test_an_older_repository_package_is_not_installed(self):
-        self.env["CORE_REPO"] = "0.0.1-1"
+        self.env["PKG_REPO"] = "0.0.1-1"
         code, out = self.install()
         self.assertEqual(code, 0, out)
         self.assertNotIn("pacman -S", out)
         self.assertIn("makepkg", out)
 
     def test_a_current_install_has_nothing_to_do(self):
-        self.env["CORE_INSTALLED"] = core_wanted()
+        ver, rel = self._pkgbuild_ver()
+        self.env["PKG_INSTALLED"] = f"{ver}-{rel}"
         code, out = self.install()
         self.assertEqual(code, 0, out)
         self.assertIn("Nothing to do", out)
         self.assertNotIn("makepkg", out)
+
+    def test_current_standalone_core_still_migrates_to_unified_omdrop(self):
+        ver, rel = self._pkgbuild_ver()
+        sha = "c" * 64
+        pkg = f"omdrop-{ver}-{rel}-aarch64.pkg.tar.zst"
+        checksums = Path(self.tmp.name) / "release-checksums.txt"
+        checksums.write_text(f"# core={core_wanted()}\n{sha}  {pkg}\n")
+        self.env["CORE_INSTALLED"] = core_wanted()
+        self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
+        self.env["OMDROP_ARCH"] = "aarch64"
+        result = self.omdrop("install")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertNotIn("Nothing to do", out)
+        self.assertIn("sudo pacman -U --needed", out)
+        self.assertIn("/usr/bin/omdrop setup", out)
 
     def test_an_older_install_is_updated(self):
         self.env["CORE_INSTALLED"] = "0.0.1-1"
@@ -432,7 +455,7 @@ exit 0
         sha = "a" * 64
         pkg = f"omdrop-{ver}-{rel}-aarch64.pkg.tar.zst"
         checksums = Path(self.tmp.name) / "release-checksums.txt"
-        checksums.write_text(f"{sha}  {pkg}\n")
+        checksums.write_text(f"# core={core_wanted()}\n{sha}  {pkg}\n")
         self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
         self.env["OMDROP_ARCH"] = "aarch64"
         result = self.omdrop("install")
@@ -440,18 +463,64 @@ exit 0
         self.assertEqual(result.returncode, 0, out)
         self.assertIn(f"releases/download/v{ver}/{pkg}", out)
         self.assertIn(f"'{sha}'", out)
+        self.assertIn("mktemp -d", out)
+        self.assertIn("chmod 700", out)
         self.assertIn("sha256sum -c -", out)
         self.assertIn("sudo pacman -U --needed", out)
         self.assertIn("/usr/bin/omdrop setup", out)
         self.assertNotIn("makepkg", out)
 
+    def test_install_checksum_mismatch_aborts_before_pacman_and_setup(self):
+        ver, rel = self._pkgbuild_ver()
+        sha = "a" * 64
+        pkg = f"omdrop-{ver}-{rel}-x86_64.pkg.tar.zst"
+        checksums = Path(self.tmp.name) / "release-checksums.txt"
+        checksums.write_text(f"# core={core_wanted()}\n{sha}  {pkg}\n")
+        self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
+        self.env["OMDROP_ARCH"] = "x86_64"
+        # Capture the exact inner bash script launched in the terminal.
+        script_file = Path(self.tmp.name) / "captured.sh"
+        self.command("omarchy-launch-floating-terminal-with-presentation",
+                     f"#!/bin/sh\nprintf '%s\\n' \"$1\" > {script_file}\n")
+        result = self.omdrop("install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # Execute the generated script with stubbed curl (tampered payload) and
+        # stubbed sudo; verify sha256sum fails and sudo never runs.
+        sudo_ran = Path(self.tmp.name) / "sudo-ran"
+        self.command("curl", "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\nprintf 'tampered' > \"$out\"\n")
+        self.command("sudo", f"#!/bin/sh\ntouch {sudo_ran}\nexit 0\n")
+        script = script_file.read_text()
+        # Strip the outer interactive wrapper (read -n 1) by running the core
+        # commands from `mkdir -p` through `/usr/bin/omdrop setup` under `set -e`.
+        lines = script.splitlines()
+        start = next(i for i, l in enumerate(lines) if "mkdir -p " in l)
+        end = next(i for i, l in enumerate(lines) if "/usr/bin/omdrop setup" in l)
+        inner = "set -e\n" + "\n".join(lines[start:end + 1]) + "\n"
+        run = subprocess.run(["bash", "-c", inner], env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("FAILED", run.stdout + run.stderr)
+        self.assertFalse(sudo_ran.exists(), "sudo pacman -U must not run after checksum mismatch")
+
+    def test_install_stale_core_pin_falls_back_to_makepkg(self):
+        ver, rel = self._pkgbuild_ver()
+        checksums = Path(self.tmp.name) / "release-checksums.txt"
+        checksums.write_text(f"# core=0.0.1-1\n{'d' * 64}  omdrop-{ver}-{rel}-x86_64.pkg.tar.zst\n")
+        self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
+        self.env["OMDROP_ARCH"] = "x86_64"
+        result = self.omdrop("install")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("makepkg", out)
+        self.assertNotIn("curl", out)
+
     def test_install_local_build_skips_repo_and_prebuilt_download(self):
         ver, rel = self._pkgbuild_ver()
         checksums = Path(self.tmp.name) / "release-checksums.txt"
-        checksums.write_text(f"{'b' * 64}  omdrop-{ver}-{rel}-x86_64.pkg.tar.zst\n")
+        checksums.write_text(f"# core={core_wanted()}\n{'b' * 64}  omdrop-{ver}-{rel}-x86_64.pkg.tar.zst\n")
         self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
         self.env["OMDROP_ARCH"] = "x86_64"
-        self.env["CORE_REPO"] = core_wanted()
+        self.env["PKG_REPO"] = f"{ver}-{rel}"
         result = self.omdrop("install", "--local-build")
         out = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, out)
@@ -462,7 +531,7 @@ exit 0
     def test_install_ignores_malformed_checksum_pin_and_falls_back_to_makepkg(self):
         ver, rel = self._pkgbuild_ver()
         checksums = Path(self.tmp.name) / "release-checksums.txt"
-        checksums.write_text(f"SKIP  omdrop-{ver}-{rel}-x86_64.pkg.tar.zst\n")
+        checksums.write_text(f"# core={core_wanted()}\nSKIP  omdrop-{ver}-{rel}-x86_64.pkg.tar.zst\n")
         self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
         self.env["OMDROP_ARCH"] = "x86_64"
         result = self.omdrop("install")

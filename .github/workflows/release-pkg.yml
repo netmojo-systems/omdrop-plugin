@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (defaults to current ref)"
+        description: "Release tag to build (must match v<pkgver>, defaults to current ref)"
         required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -22,32 +22,49 @@ jobs:
         include:
           - arch: x86_64
             runs_on: ubuntu-latest
-            container: archlinux:latest
+            # archlinux:latest (linux/amd64)
+            container: archlinux@sha256:02487d5634a88ef78f93874fa4008dfd60c20cd785cb7dccb0757b130cf49662
           - arch: aarch64
             runs_on: ubuntu-24.04-arm
-            container: lopsided/archlinux:latest
+            # menci/archlinuxarm:latest (linux/arm64)
+            container: menci/archlinuxarm@sha256:fd7aa52a2893f157618450c9c7856970a6634b75011f3835b0301e2dc1109628
     runs-on: ${{ matrix.runs_on }}
     container: ${{ matrix.container }}
     steps:
-      - name: Install build dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git rust openssl dbus python
+      - name: Install build and runtime dependencies
+        run: >-
+          pacman -Syu --noconfirm --needed
+          base-devel git rust openssl polkit systemd iproute2
+          bash python python-libarchive-c keyutils dbus
 
       - name: Checkout tag
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
 
       - name: Build unified omdrop package
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || {
+            echo "error: ${TAG} is not a git tag" >&2
+            exit 1
+          }
+
           useradd --create-home builder
           mkdir -p /tmp/pkgbuild /tmp/out
           cp omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD omarchy-pkgs/pkgbuilds/omdrop/omdrop.install /tmp/pkgbuild/
 
           pkgver=$(sed -n 's/^pkgver=//p' /tmp/pkgbuild/PKGBUILD)
-          git archive --format=tar.gz --prefix="omdrop-plugin-${pkgver}/" HEAD \
+          if [ "${TAG}" != "v${pkgver}" ]; then
+            echo "error: tag ${TAG} does not match PKGBUILD pkgver v${pkgver}" >&2
+            exit 1
+          fi
+
+          git archive --format=tar.gz --prefix="omdrop-plugin-${pkgver}/" "refs/tags/${TAG}" \
             > "/tmp/pkgbuild/omdrop-${pkgver}.tar.gz"
           tar_sha=$(sha256sum "/tmp/pkgbuild/omdrop-${pkgver}.tar.gz" | awk '{print $1}')
           sed -i "s/^sha256sums=.*/sha256sums=('${tar_sha}')/" /tmp/pkgbuild/PKGBUILD
@@ -58,6 +75,11 @@ jobs:
           cd /tmp/out
           pkg=$(ls omdrop-*.pkg.tar.zst | head -n 1)
           test -n "$pkg"
+          bsdtar -xOf "$pkg" .PKGINFO | grep -qx "arch = ${ARCH}" || {
+            echo "error: built package ${pkg} does not match expected arch ${ARCH}" >&2
+            bsdtar -xOf "$pkg" .PKGINFO | grep '^arch =' >&2 || true
+            exit 1
+          }
           sha256sum "$pkg" > "${pkg}.sha256"
           ls -la
 
@@ -73,6 +95,8 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download package artifacts
         uses: actions/download-artifact@v4
@@ -84,11 +108,24 @@ jobs:
       - name: Attach packages to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
+          set +e
+          rel_json=$(gh release view "$TAG" --json isDraft 2>&1)
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            is_draft=$(printf '%s' "$rel_json" | jq -r '.isDraft')
+            if [ "$is_draft" = "true" ]; then
+              gh release upload "$TAG" dist/* --clobber
+            else
+              gh release upload "$TAG" dist/*
+            fi
+          elif printf '%s' "$rel_json" | grep -qi "release not found"; then
             gh release create "$TAG" dist/* --title "${TAG#v}" --draft --verify-tag
+          else
+            echo "error: gh release view failed: $rel_json" >&2
+            exit 1
           fi

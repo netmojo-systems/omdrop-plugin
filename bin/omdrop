@@ -1606,19 +1606,33 @@ core_packaged() {
   [[ "$(pacman -Qqo "$OMDROP_CORE" 2>/dev/null)" == "$OMDROP_PKG" ]]
 }
 
-# Lookup a pinned SHA-256 for the unified release package of this arch from
-# omarchy-pkgs/pkgbuilds/omdrop/release-checksums.txt (or OMDROP_RELEASE_CHECKSUMS
-# in tests). Prints "<sha256> <filename> <pkgver>" when a valid 64-hex pin exists.
-release_pkg_pin() {
-  local file="${OMDROP_RELEASE_CHECKSUMS:-$PROJ/omarchy-pkgs/pkgbuilds/omdrop/release-checksums.txt}"
-  local arch="${OMDROP_ARCH:-$(uname -m)}"
+# Unified omdrop package version from omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD.
+pkg_wanted() {
   local pkgbuild="$PROJ/omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD"
-  [[ -r "$file" && -r "$pkgbuild" ]] || return 1
-  local pkgver pkgrel want_name line sha name
+  [[ -r "$pkgbuild" ]] || return 1
+  local pkgver pkgrel
   pkgver=$(sed -n 's/^pkgver=//p' "$pkgbuild" | head -n 1)
   pkgrel=$(sed -n 's/^pkgrel=//p' "$pkgbuild" | head -n 1)
   [[ -n "$pkgver" && -n "$pkgrel" ]] || return 1
-  want_name="omdrop-${pkgver}-${pkgrel}-${arch}.pkg.tar.zst"
+  printf '%s-%s\n' "$pkgver" "$pkgrel"
+}
+
+# Lookup a pinned SHA-256 for the unified release package of this arch from
+# omarchy-pkgs/pkgbuilds/omdrop/release-checksums.txt (or OMDROP_RELEASE_CHECKSUMS
+# in tests). Requires a "# core=<ver>" header >= $1 (core_wanted) so a stale
+# pin can never downgrade core. Prints "<sha256> <filename> <pkgver>".
+release_pkg_pin() {
+  local want_core=$1
+  local file="${OMDROP_RELEASE_CHECKSUMS:-$PROJ/omarchy-pkgs/pkgbuilds/omdrop/release-checksums.txt}"
+  local arch="${OMDROP_ARCH:-$(uname -m)}"
+  local pkg_want
+  [[ -r "$file" ]] && pkg_want=$(pkg_wanted) || return 1
+  local pin_core
+  pin_core=$(sed -n 's/^# core=\([^[:space:]]*\)$/\1/p' "$file" | head -n 1)
+  [[ -n "$pin_core" ]] && version_ge "$pin_core" "$want_core" || return 1
+  local pkgver=${pkg_want%-*}
+  local want_name="omdrop-${pkg_want}-${arch}.pkg.tar.zst"
+  local sha name
   while read -r sha name; do
     [[ "$name" == "$want_name" && "$sha" =~ ^[0-9a-f]{64}$ ]] || continue
     printf '%s %s %s\n' "$sha" "$name" "$pkgver"
@@ -1627,12 +1641,11 @@ release_pkg_pin() {
   return 1
 }
 
-# Installed from a repository that carries this version or newer, from a
-# SHA-256-pinned GitHub Release package (unless --local-build is passed), and
-# otherwise built from this plugin's core/ with makepkg, in the same visible
-# terminal as install-driver. The build tree and package go to the cache, not
-# the plugin's clone. Its tests ran in CI on the same tree, and need tools a
-# user may not have, so the build skips them.
+# Installs the unified omdrop package (plugin + core): from a repository that
+# carries this version or newer, from a SHA-256-pinned GitHub Release package
+# (unless --local-build is passed), and otherwise built locally from this
+# repository's unified PKGBUILD with makepkg, in the same visible terminal as
+# install-driver.
 cmd_install_core() {
   local local_build=0
   while (( $# )); do
@@ -1641,11 +1654,13 @@ cmd_install_core() {
       *) die "usage: omdrop install [--local-build]" ;;
     esac
   done
-  local want have repo build cache core_q cache_q pin sha pkg_name pkg_ver url url_q pkg_q
+  local want pkg_want have repo build cache proj_q cache_q pin sha pkg_name pkg_ver url url_q
   core_packaged \
     && die "omdrop-core comes with the $OMDROP_PKG package, which updates it with the rest of the system (omarchy update)."
   want=$(core_wanted) \
     || die "This copy of the plugin has no core/ to build omdrop-core from."
+  pkg_want=$(pkg_wanted) \
+    || die "This copy of the plugin has no unified omdrop PKGBUILD to install from."
   if radio_probe; then
     radio_probe_hung && die "$(radio_probe_hung_say)"
     if ! core_backend_ok; then
@@ -1668,45 +1683,58 @@ cmd_install_core() {
   else
     echo "omdrop cannot tell where it is installed, so it did not put the omdrop command on your PATH. Run its bin/omdrop setup from the plugin directory." >&2
   fi
-  if have=$(pacman -Q "$CORE_PKG" 2>/dev/null); then
+  if have=$(pacman -Q "$OMDROP_PKG" 2>/dev/null); then
     have=${have##* }
-    if version_ge "$have" "$want"; then
-      echo "omdrop-core $have is installed and current. Nothing to do."
+    if version_ge "$have" "$pkg_want"; then
+      echo "omdrop $have is installed and current. Nothing to do."
       return 0
     fi
   fi
   # The programs change under a running window; the new ones start cleanly.
-  receiving && die "Omdrop is receiving. Turn it off first (omdrop off), then run omdrop install-core again."
+  receiving && die "Omdrop is receiving. Turn it off first (omdrop off), then run omdrop install again."
 
   repo=
   if (( ! local_build )); then
-    repo=$(pacman -Si "$CORE_PKG" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1)
+    repo=$(pacman -Si "$OMDROP_PKG" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1)
   fi
-  if (( ! local_build )) && [[ -n "$repo" ]] && version_ge "$repo" "$want"; then
+  if (( ! local_build )) && [[ -n "$repo" ]] && version_ge "$repo" "$pkg_want"; then
     build="set -e
-sudo pacman -S --needed $CORE_PKG"
-  elif (( ! local_build )) && pin=$(release_pkg_pin); then
+sudo pacman -S --needed $OMDROP_PKG
+/usr/bin/omdrop setup"
+  elif (( ! local_build )) && pin=$(release_pkg_pin "$want"); then
     read -r sha pkg_name pkg_ver <<< "$pin"
-    cache="${XDG_CACHE_HOME:-$HOME/.cache}/omdrop/releases"
+    cache="${XDG_CACHE_HOME:-$HOME/.cache}/omdrop"
     url="https://github.com/netmojo-systems/omdrop-plugin/releases/download/v${pkg_ver}/${pkg_name}"
     printf -v cache_q '%q' "$cache"
     printf -v url_q '%q' "$url"
-    printf -v pkg_q '%q' "$cache/$pkg_name"
     build="set -e
 mkdir -p $cache_q
+tmp=\$(mktemp -d $cache_q/install.XXXXXX)
+chmod 700 \"\$tmp\"
+trap 'rm -rf \"\$tmp\"' EXIT
+pkg=\"\$tmp/${pkg_name}\"
 echo 'Downloading ${pkg_name}...'
-curl -fsSL $url_q -o $pkg_q
-printf '%s  %s\\n' '$sha' $pkg_q | sha256sum -c -
-sudo pacman -U --needed $pkg_q
+curl -fsSL $url_q -o \"\$pkg\"
+printf '%s  %s\\n' '$sha' \"\$pkg\" | sha256sum -c -
+sudo pacman -U --needed \"\$pkg\"
 /usr/bin/omdrop setup"
   else
-    cache="${XDG_CACHE_HOME:-$HOME/.cache}/omdrop/omdrop-core"
-    printf -v core_q '%q' "$PROJ/core"
+    cache="${XDG_CACHE_HOME:-$HOME/.cache}/omdrop"
+    local pkgver=${pkg_want%-*}
+    printf -v proj_q '%q' "$PROJ"
     printf -v cache_q '%q' "$cache"
     build="set -e
 mkdir -p $cache_q
-echo 'Building omdrop-core $want from this plugin.'
-BUILDDIR=$cache_q/build PKGDEST=$cache_q makepkg --dir $core_q --syncdeps --install --needed --force --nocheck"
+tmp=\$(mktemp -d $cache_q/build.XXXXXX)
+chmod 700 \"\$tmp\"
+trap 'rm -rf \"\$tmp\"' EXIT
+cp $proj_q/omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD $proj_q/omarchy-pkgs/pkgbuilds/omdrop/omdrop.install \"\$tmp/\"
+git -C $proj_q archive --format=tar.gz --prefix=omdrop-plugin-${pkgver}/ HEAD > \"\$tmp/omdrop-${pkgver}.tar.gz\"
+tar_sha=\$(sha256sum \"\$tmp/omdrop-${pkgver}.tar.gz\" | awk '{print \$1}')
+sed -i \"s/^sha256sums=.*/sha256sums=('\$tar_sha')/\" \"\$tmp/PKGBUILD\"
+echo 'Building omdrop $pkg_want from this plugin.'
+BUILDDIR=\"\$tmp/build\" PKGDEST=\"\$tmp/pkg\" makepkg --dir \"\$tmp\" --syncdeps --install --needed --force --nocheck
+/usr/bin/omdrop setup"
   fi
   build="$build
 echo

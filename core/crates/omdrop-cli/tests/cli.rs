@@ -2816,7 +2816,7 @@ fn install_core_runs_the_plugins_installer() {
     assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
     assert_eq!(
         std::fs::read_to_string(&record).unwrap(),
-        "install python\n"
+        "install-core python\n"
     );
 
     let out = Command::new(env!("CARGO_BIN_EXE_omdrop"))
@@ -2830,7 +2830,7 @@ fn install_core_runs_the_plugins_installer() {
     assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
     assert_eq!(
         std::fs::read_to_string(&record).unwrap(),
-        "install --local-build python\n"
+        "install-core --local-build python\n"
     );
 }
 

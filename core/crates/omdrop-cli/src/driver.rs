@@ -625,7 +625,7 @@ pub fn cmd_install_core(args: &[String]) -> i32 {
     };
     let script = plugin.join("bin/omdrop");
     let err = Command::new(&script)
-        .arg("install")
+        .arg("install-core")
         .args(args)
         .env("OMDROP_IMPLEMENTATION", "python")
         .exec();
