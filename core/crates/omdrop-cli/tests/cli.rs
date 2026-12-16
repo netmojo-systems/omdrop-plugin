@@ -2803,6 +2803,7 @@ fn a_backend_cannot_claim_the_ids_the_panel_acts_on() {
     let r = Radio::new();
     let probe = owl(serde_json::json!([
         {"id": "driver", "say": "The OWL daemon\n  is missing."},
+        {"id": "library", "say": "A backend dependency is missing."},
         {"id": "radio", "say": "Wi-Fi is not connected."},
         {"id": "", "say": "no id"},
         {"id": "x"},
@@ -2810,7 +2811,11 @@ fn a_backend_cannot_claim_the_ids_the_panel_acts_on() {
     ]));
     r.helper(&backend_helper(Some(probe)));
     let doctor = r.doctor();
-    assert_eq!(r.ids(), ["backend-driver", "radio"], "{doctor}");
+    assert_eq!(
+        r.ids(),
+        ["backend-driver", "backend-library", "radio"],
+        "{doctor}"
+    );
     assert_eq!(doctor["missing"][0]["say"], "The OWL daemon is missing.");
 }
 

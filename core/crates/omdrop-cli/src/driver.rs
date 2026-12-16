@@ -35,8 +35,8 @@ const DRIVER_VERSION: &str = "0.11.0";
 /// The hook API accepted by `omdrop-radio start`, independent of the
 /// backend package's version.
 const HOOKS_VERSION: u64 = 1;
-/// A backend cannot claim one of the panel's own actions.
-const PLUGIN_ITEM_IDS: [&str; 3] = ["driver", "service", "firewall"];
+/// Older panels still offer installation for the reserved `library` ID.
+const PLUGIN_ITEM_IDS: [&str; 4] = ["driver", "library", "service", "firewall"];
 /// A probe is a few hundred bytes; anything past this is not an answer.
 const PROBE_MAX: usize = 1 << 20;
 
