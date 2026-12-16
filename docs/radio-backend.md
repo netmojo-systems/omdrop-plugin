@@ -6,19 +6,28 @@ receiver (`airdrop-serve.py`, on `awdl0`, TCP 8771). The **radio backend** makes
 [omdrop-awdl](https://github.com/netmojo-systems/omdrop-awdl), for the Broadcom
 Wi-Fi in Apple Silicon Macs, whose firmware speaks AWDL.
 
-Another backend can drive a different radio. For example, omdrop-owl, from
-[Owly](https://github.com/t4t5/owly), runs AWDL in userspace through Owly's
-radio service on cards such as the MediaTek MT7925, and
-[omdrop-bcm4360](https://github.com/bydash-xyz/omdrop-bcm4360) runs it in
-userspace over Broadcom's `wl` driver on Intel MacBooks with the BCM4360. The
-plugin finds the backend's helpers in `/usr/lib/omdrop`, on `PATH`, or through
-`OMDROP_DISCOVERABLE` and `OMDROP_SENDER`, and calls them as below.
+Another backend can drive a different radio. For example:
+
+- [omdrop-kait2en-radio](https://github.com/23rd/omdrop-kait2en-radio) runs AWDL
+  in `awdl-only` mode through KaiT2en's `t2drop` on Intel Macs with a T2 chip
+  and Broadcom BCM4364 Wi-Fi, using a KaiT2en AWDL-capable kernel. It is a
+  hooks-only backend for `omdrop-core`.
+- [omdrop-bcm4360](https://github.com/bydash-xyz/omdrop-bcm4360) runs AWDL in
+  userspace over Broadcom's `wl` driver on Intel MacBooks with the BCM4360.
+- omdrop-owl, from [Owly](https://github.com/t4t5/owly), runs AWDL in
+  userspace through Owly's radio service on cards such as the MediaTek MT7925.
+
+For the bash and Python fallback, the plugin finds the backend's helpers in
+`/usr/lib/omdrop`, on `PATH`, or through `OMDROP_DISCOVERABLE` and
+`OMDROP_SENDER`, and calls them as below.
 
 This page describes the interface the bash and Python programs use. Omdrop
-runs omdrop-core (`core/`) instead wherever the radio backend supports it:
-today omdrop-awdl, omdrop-bcm4360, and omdrop-owl from 0.4.0, which ships
-core's hooks; `setup` and `doctor` offer core with omdrop-awdl and omdrop-owl
-(#73). Core uses the same `omdrop-discoverable` when a
+runs omdrop-core (`core/`) instead wherever the radio backend ships contract v1
+hooks (`/usr/lib/omdrop/radio/`): today omdrop-awdl (0.10.0+),
+omdrop-kait2en-radio, omdrop-bcm4360, and omdrop-owl from 0.4.0. `setup`,
+`doctor`, and `install-core` offer core with omdrop-awdl and any backend whose
+probe reports `"hooks": 1` on supported hardware (#73, #169). Core uses the same
+`omdrop-discoverable` when a
 backend ships nothing else. A backend can instead provide per-operation hooks in
 `/usr/lib/omdrop/radio/`, as described in
 [the backend contract](../core/docs/backend-contract.md); core then drives the
@@ -74,6 +83,10 @@ taken for omdrop-awdl, and `omdrop install-driver` refuses to run.
   1Password needs 0.7.0) compare against this instead of the
   `brcmfmac-awdl-dkms` package. Newer helper features, such as sending links,
   are found by asking the sender, so they need no contract bump.
+- `hooks`: `1` when the backend installs contract v1 hooks in
+  `/usr/lib/omdrop/radio/`. `omdrop setup`, `omdrop doctor`, and
+  `omdrop install-core` use this (with `hardware` not `false`) to offer and
+  install `omdrop-core`.
 - `hardware`: false when this machine has no radio the backend can drive. Then
   only the `hardware` item from `missing` is shown, as for a non-Mac today.
 - `missing`: what stands in the way, most fundamental first, as
