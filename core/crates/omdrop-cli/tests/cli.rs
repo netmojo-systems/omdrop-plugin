@@ -2816,7 +2816,21 @@ fn install_core_runs_the_plugins_installer() {
     assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
     assert_eq!(
         std::fs::read_to_string(&record).unwrap(),
-        "install-core python\n"
+        "install python\n"
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_omdrop"))
+        .args(["install", "--local-build"])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        "install --local-build python\n"
     );
 }
 

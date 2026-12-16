@@ -143,7 +143,7 @@ panel_refresh() {
 case "${OMDROP_IMPLEMENTATION:-}" in
   python) ;;
   rust|'')
-    if [[ "${1:-}" == install-core ]]; then
+    if [[ "${1:-}" == install || "${1:-}" == install-core ]]; then
       :
     elif [[ -x "$OMDROP_CORE" && "$(readlink -f "$OMDROP_CORE")" != "$SELF" ]]; then
       if [[ ! -x "$OMDROP_HOOKS/probe" ]]; then
@@ -348,9 +348,10 @@ omdrop -- send and receive files with nearby Apple devices
                     see, this computer's certificate, and the handler that
                     opens received links on double-click. Safe to run again.
   doctor [--json]   what is still missing before this can receive
+  install [--local-build]
+                    install omdrop (plugin + core) from a verified release
+                    package, or build locally from this plugin (--local-build)
   install-driver    build and install the Wi-Fi driver, in a terminal you watch
-  install-core      install omdrop-core, the Rust version of Omdrop, built from
-                    this plugin, in a terminal you watch
   firewall ACTION   install or remove Omdrop's narrow UFW receiver rule
   links ACTION      install or remove the double-click handler for received
                     .url and .webloc links
@@ -361,6 +362,7 @@ omdrop -- send and receive files with nearby Apple devices
 
 Aliases, if you reach for a different word:
   start = on      stop = off      list = peers      vis, viz = visibility
+  install-core = install
 
 Examples:
   omdrop on 10m
@@ -1604,13 +1606,42 @@ core_packaged() {
   [[ "$(pacman -Qqo "$OMDROP_CORE" 2>/dev/null)" == "$OMDROP_PKG" ]]
 }
 
-# Installed from a repository that carries this version or newer, and otherwise
-# built from this plugin's core/ with makepkg, in the same visible terminal as
-# install-driver. The build tree and package go to the cache, not the plugin's
-# clone. Its tests ran in CI on the same tree, and need tools a user may not
-# have, so the build skips them.
+# Lookup a pinned SHA-256 for the unified release package of this arch from
+# omarchy-pkgs/pkgbuilds/omdrop/release-checksums.txt (or OMDROP_RELEASE_CHECKSUMS
+# in tests). Prints "<sha256> <filename> <pkgver>" when a valid 64-hex pin exists.
+release_pkg_pin() {
+  local file="${OMDROP_RELEASE_CHECKSUMS:-$PROJ/omarchy-pkgs/pkgbuilds/omdrop/release-checksums.txt}"
+  local arch="${OMDROP_ARCH:-$(uname -m)}"
+  local pkgbuild="$PROJ/omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD"
+  [[ -r "$file" && -r "$pkgbuild" ]] || return 1
+  local pkgver pkgrel want_name line sha name
+  pkgver=$(sed -n 's/^pkgver=//p' "$pkgbuild" | head -n 1)
+  pkgrel=$(sed -n 's/^pkgrel=//p' "$pkgbuild" | head -n 1)
+  [[ -n "$pkgver" && -n "$pkgrel" ]] || return 1
+  want_name="omdrop-${pkgver}-${pkgrel}-${arch}.pkg.tar.zst"
+  while read -r sha name; do
+    [[ "$name" == "$want_name" && "$sha" =~ ^[0-9a-f]{64}$ ]] || continue
+    printf '%s %s %s\n' "$sha" "$name" "$pkgver"
+    return 0
+  done < "$file"
+  return 1
+}
+
+# Installed from a repository that carries this version or newer, from a
+# SHA-256-pinned GitHub Release package (unless --local-build is passed), and
+# otherwise built from this plugin's core/ with makepkg, in the same visible
+# terminal as install-driver. The build tree and package go to the cache, not
+# the plugin's clone. Its tests ran in CI on the same tree, and need tools a
+# user may not have, so the build skips them.
 cmd_install_core() {
-  local want have repo build cache core_q cache_q
+  local local_build=0
+  while (( $# )); do
+    case "$1" in
+      --local-build) local_build=1; shift ;;
+      *) die "usage: omdrop install [--local-build]" ;;
+    esac
+  done
+  local want have repo build cache core_q cache_q pin sha pkg_name pkg_ver url url_q pkg_q
   core_packaged \
     && die "omdrop-core comes with the $OMDROP_PKG package, which updates it with the rest of the system (omarchy update)."
   want=$(core_wanted) \
@@ -1647,10 +1678,27 @@ cmd_install_core() {
   # The programs change under a running window; the new ones start cleanly.
   receiving && die "Omdrop is receiving. Turn it off first (omdrop off), then run omdrop install-core again."
 
-  repo=$(pacman -Si "$CORE_PKG" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1)
-  if [[ -n "$repo" ]] && version_ge "$repo" "$want"; then
+  repo=
+  if (( ! local_build )); then
+    repo=$(pacman -Si "$CORE_PKG" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1)
+  fi
+  if (( ! local_build )) && [[ -n "$repo" ]] && version_ge "$repo" "$want"; then
     build="set -e
 sudo pacman -S --needed $CORE_PKG"
+  elif (( ! local_build )) && pin=$(release_pkg_pin); then
+    read -r sha pkg_name pkg_ver <<< "$pin"
+    cache="${XDG_CACHE_HOME:-$HOME/.cache}/omdrop/releases"
+    url="https://github.com/netmojo-systems/omdrop-plugin/releases/download/v${pkg_ver}/${pkg_name}"
+    printf -v cache_q '%q' "$cache"
+    printf -v url_q '%q' "$url"
+    printf -v pkg_q '%q' "$cache/$pkg_name"
+    build="set -e
+mkdir -p $cache_q
+echo 'Downloading ${pkg_name}...'
+curl -fsSL $url_q -o $pkg_q
+printf '%s  %s\\n' '$sha' $pkg_q | sha256sum -c -
+sudo pacman -U --needed $pkg_q
+/usr/bin/omdrop setup"
   else
     cache="${XDG_CACHE_HOME:-$HOME/.cache}/omdrop/omdrop-core"
     printf -v core_q '%q' "$PROJ/core"
@@ -3751,7 +3799,7 @@ case "${1:-status}" in
   skill|skills) shift; cmd_skill "$@" ;;
   open-link) shift; cmd_open_link "$@" ;;
   install-driver) shift; cmd_install_driver ;;
-  install-core) shift; cmd_install_core ;;
+  install|install-core) shift; cmd_install_core "$@" ;;
   firewall) shift; cmd_firewall "$@" ;;
   act)    shift; cmd_act "$@" ;;
   watch)  shift; cmd_watch "$@" ;;

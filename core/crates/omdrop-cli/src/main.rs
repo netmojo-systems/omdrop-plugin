@@ -95,9 +95,10 @@ const USAGE: &str = r#"omdrop -- send and receive files with nearby Apple device
                     see, this computer's certificate, and the handler that
                     opens received links on double-click. Safe to run again.
   doctor [--json]   what is still missing before this can receive
+  install [--local-build]
+                    install omdrop (plugin + core) from a verified release
+                    package, or build locally from this plugin (--local-build)
   install-driver    build and install the Wi-Fi driver, in a terminal you watch
-  install-core      install omdrop-core, the Rust version of Omdrop, built from
-                    this plugin, in a terminal you watch
   firewall ACTION   install or remove Omdrop's narrow UFW receiver rule
   links ACTION      install or remove the double-click handler for received
                     .url and .webloc links
@@ -108,6 +109,7 @@ const USAGE: &str = r#"omdrop -- send and receive files with nearby Apple device
 
 Aliases, if you reach for a different word:
   start = on      stop = off      list = peers      vis, viz = visibility
+  install-core = install
 
 Examples:
   omdrop on 10m
@@ -187,7 +189,7 @@ fn main() {
         "skill" | "skills" => links::cmd_skill(&s),
         "open-link" => links::cmd_open_link(rest),
         "install-driver" => driver::cmd_install_driver(),
-        "install-core" => driver::cmd_install_core(),
+        "install" | "install-core" => driver::cmd_install_core(&s),
         "firewall" => driver::cmd_firewall(&s),
         "act" => links::cmd_act(rest),
         "watch" => links::cmd_watch(&s),

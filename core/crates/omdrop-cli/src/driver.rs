@@ -618,16 +618,15 @@ pub fn core_offers() -> Vec<(String, String)> {
 /// is one installer: the plugin's own. The plugin's bin/omdrop runs
 /// install-core itself and never hands it here; this is for someone who runs
 /// core's binary directly.
-pub fn cmd_install_core() -> i32 {
+pub fn cmd_install_core(args: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
     let Some(plugin) = ctx().plugin_dir() else {
-        die(
-            "omdrop install-core builds omdrop-core from the Omdrop plugin, and no plugin was found.",
-        );
+        die("omdrop install builds omdrop from the Omdrop plugin, and no plugin was found.");
     };
     let script = plugin.join("bin/omdrop");
     let err = Command::new(&script)
-        .arg("install-core")
+        .arg("install")
+        .args(args)
         .env("OMDROP_IMPLEMENTATION", "python")
         .exec();
     die(format!("could not run {}: {err}", script.display()))

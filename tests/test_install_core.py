@@ -419,6 +419,63 @@ exit 0
         self.assertIn("OMDROP_IMPLEMENTATION must be python or rust", out)
         self.assertNotIn("makepkg", out)
 
+    # --- omdrop install, --local-build, and verified release downloads --------
+
+    def _pkgbuild_ver(self):
+        text = (ROOT / "omarchy-pkgs" / "pkgbuilds" / "omdrop" / "PKGBUILD").read_text()
+        ver = re.search(r"^pkgver=(\S+)$", text, re.M).group(1)
+        rel = re.search(r"^pkgrel=(\S+)$", text, re.M).group(1)
+        return ver, rel
+
+    def test_install_downloads_and_verifies_pinned_release_package(self):
+        ver, rel = self._pkgbuild_ver()
+        sha = "a" * 64
+        pkg = f"omdrop-{ver}-{rel}-aarch64.pkg.tar.zst"
+        checksums = Path(self.tmp.name) / "release-checksums.txt"
+        checksums.write_text(f"{sha}  {pkg}\n")
+        self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
+        self.env["OMDROP_ARCH"] = "aarch64"
+        result = self.omdrop("install")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn(f"releases/download/v{ver}/{pkg}", out)
+        self.assertIn(f"'{sha}'", out)
+        self.assertIn("sha256sum -c -", out)
+        self.assertIn("sudo pacman -U --needed", out)
+        self.assertIn("/usr/bin/omdrop setup", out)
+        self.assertNotIn("makepkg", out)
+
+    def test_install_local_build_skips_repo_and_prebuilt_download(self):
+        ver, rel = self._pkgbuild_ver()
+        checksums = Path(self.tmp.name) / "release-checksums.txt"
+        checksums.write_text(f"{'b' * 64}  omdrop-{ver}-{rel}-x86_64.pkg.tar.zst\n")
+        self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
+        self.env["OMDROP_ARCH"] = "x86_64"
+        self.env["CORE_REPO"] = core_wanted()
+        result = self.omdrop("install", "--local-build")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("makepkg", out)
+        self.assertNotIn("pacman -S", out)
+        self.assertNotIn("pacman -U", out)
+
+    def test_install_ignores_malformed_checksum_pin_and_falls_back_to_makepkg(self):
+        ver, rel = self._pkgbuild_ver()
+        checksums = Path(self.tmp.name) / "release-checksums.txt"
+        checksums.write_text(f"SKIP  omdrop-{ver}-{rel}-x86_64.pkg.tar.zst\n")
+        self.env["OMDROP_RELEASE_CHECKSUMS"] = str(checksums)
+        self.env["OMDROP_ARCH"] = "x86_64"
+        result = self.omdrop("install")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("makepkg", out)
+        self.assertNotIn("curl", out)
+
+    def test_install_rejects_unknown_flag(self):
+        result = self.omdrop("install", "--bogus")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("usage: omdrop install [--local-build]", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

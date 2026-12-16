@@ -1,0 +1,94 @@
+name: Release packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (defaults to current ref)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs_on: ubuntu-latest
+            container: archlinux:latest
+          - arch: aarch64
+            runs_on: ubuntu-24.04-arm
+            container: lopsided/archlinux:latest
+    runs-on: ${{ matrix.runs_on }}
+    container: ${{ matrix.container }}
+    steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed base-devel git rust openssl dbus python
+
+      - name: Checkout tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Build unified omdrop package
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          useradd --create-home builder
+          mkdir -p /tmp/pkgbuild /tmp/out
+          cp omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD omarchy-pkgs/pkgbuilds/omdrop/omdrop.install /tmp/pkgbuild/
+
+          pkgver=$(sed -n 's/^pkgver=//p' /tmp/pkgbuild/PKGBUILD)
+          git archive --format=tar.gz --prefix="omdrop-plugin-${pkgver}/" HEAD \
+            > "/tmp/pkgbuild/omdrop-${pkgver}.tar.gz"
+          tar_sha=$(sha256sum "/tmp/pkgbuild/omdrop-${pkgver}.tar.gz" | awk '{print $1}')
+          sed -i "s/^sha256sums=.*/sha256sums=('${tar_sha}')/" /tmp/pkgbuild/PKGBUILD
+
+          chown -R builder:builder /tmp/pkgbuild /tmp/out
+          su builder -c "cd /tmp/pkgbuild && PKGDEST=/tmp/out makepkg --cleanbuild --force"
+
+          cd /tmp/out
+          pkg=$(ls omdrop-*.pkg.tar.zst | head -n 1)
+          test -n "$pkg"
+          sha256sum "$pkg" > "${pkg}.sha256"
+          ls -la
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omdrop-pkg-${{ matrix.arch }}
+          path: |
+            /tmp/out/omdrop-*.pkg.tar.zst
+            /tmp/out/omdrop-*.pkg.tar.zst.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: omdrop-pkg-*
+          merge-multiple: true
+
+      - name: Attach packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "${TAG#v}" --draft --verify-tag
+          fi
