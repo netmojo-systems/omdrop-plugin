@@ -42,8 +42,6 @@ omdrop install-core                          # update omdrop-core if your backen
 omdrop install-driver                        # on Apple Silicon Macs, update the driver if needed
 ```
 
-Run `omdrop install-core` before `omdrop install-driver` so `omdrop-core` checks the driver pin. Both commands are no-ops when current, and `omdrop install-core` requires Omdrop to be off. On PCs and Intel Macs, update the radio backend through its own package. If Omdrop was on during an upgrade, turn it off and on again to restart the receiver.
-
 ## Receive files
 
 Click the bar icon to open the panel. The header shows the name Apple devices see, Omdrop's state, and the on/off switch (right-clicking the bar icon also toggles receiving).
