@@ -34,16 +34,17 @@ omdrop send NAME URL...         # web links: they open in NAME's browser
 ```
 
 - **NAME** is the device's name as its owner sees it (`MyMac`, `Alex's iPhone`),
-  matched case-insensitively. With `omdrop-core` (or `omdrop-awdl` 0.10.1+),
-  `send` picks the first device whose whole name matches as soon as it answers
-  instead of waiting for the full lookup; otherwise it waits for the full lookup
-  and prefers an exact match over a partial match. If the user gave a name, pass
+  matched case-insensitively. With `omdrop-core` running its own sender or an
+  `omdrop-awdl` 0.10.1+ sender, `send` picks the first device whose whole name
+  matches as soon as it answers. Otherwise it waits for the full lookup and
+  prefers an exact match over a partial match. If the user gave a name, pass
   it as given.
 - **`send` turns Omdrop on when it's off**, for its usual window (10
   minutes), then keeps asking nearby devices for their names for up to two
   minutes, printing each device it hears. Let it run: a device can take a
-  minute or more to be heard. Cancelling a send before its automatic start
-  finishes undoes that start. A send without a NAME needs Omdrop on first.
+  minute or more to be heard. With `omdrop-core`, cancelling a send before its
+  automatic start finishes undoes that start. A send without a NAME needs Omdrop
+  on first.
 - **Send a web page as its URL**, never as a file. `omdrop send MyMac
   https://example.com/` opens the page in a browser tab on a Mac. A `.webloc`
   or `.url` file holding a web link is sent as that link automatically.

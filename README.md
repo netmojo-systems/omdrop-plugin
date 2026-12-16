@@ -157,7 +157,7 @@ omdrop send --verbose ~/photo.jpg # protocol log, for bug reports
 
 `omdrop send` accepts `http` and `https` links, including several links in one transfer. A `.webloc` or `.url` file containing a web link is sent as that link so the recipient can open it in a browser, rather than as a downloaded shortcut. Other shortcut files remain files. Send links and files separately. omdrop-core's own sender sends links. Without omdrop-core, the radio backend's sender sends them; if it lacks link support, update the radio backend: `omdrop install-driver` on a Mac, or the backend's own package on a PC.
 
-For a named recipient, `omdrop send` searches for up to two minutes and reports devices as they answer. If Omdrop is off, it turns Omdrop on for the usual 10-minute window first (and undoes that start if cancelled before it finishes); a send without a name needs Omdrop on already. Names match without regard to case.
+For a named recipient, `omdrop send` searches for up to two minutes and reports devices as they answer. If Omdrop is off, it turns Omdrop on for the usual 10-minute window first (with omdrop-core, cancelling before that start finishes undoes it); a send without a name needs Omdrop on already. Names match without regard to case.
 
 With omdrop-core, when the sender is omdrop-core's own or omdrop-awdl 0.10.1 or newer, the first device whose whole name matches is chosen as soon as it answers. omdrop-core then stops the rest of the lookup and sends to that device, so a slower device with the same name is not considered. Those senders keep every device on one line of its own, so a name can't forge another device's row.
 
