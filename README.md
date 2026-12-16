@@ -23,7 +23,7 @@ See [docs/radio-backend.md](docs/radio-backend.md) for what a backend provides. 
 omarchy plugin add https://github.com/netmojo-systems/omdrop-plugin.git
 ```
 
-Answer yes when prompted to enable the plugin. The icon (a triangle dropping into a box) appears on the right of the bar. To move it, run `omarchy bar move netmojo.omdrop --section center`.
+Answer yes when prompted to enable the plugin. The icon (a triangle dropping into a box) appears on the right of the bar.
 
 With a backend that ships contract v1 hooks (`omdrop-awdl` 0.10.0+, `omdrop-kait2en-radio`, `omdrop-bcm4360`, or `omdrop-owl` 0.4.0+), install `omdrop-core` (the Rust implementation) with Omdrop off:
 
@@ -34,22 +34,7 @@ omdrop install-core
 On first use, the panel opens a terminal that asks for your password to install any missing receiver packages, build the Wi-Fi driver on Apple Silicon Macs, and add the UFW rule for TCP 8771 on `awdl0`.
 
 <details>
-<summary>Install from the <code>omdrop</code> package, and <code>omdrop-core</code> details</summary>
-
-### From the `omdrop` package
-
-The `omdrop` package installs the plugin and `omdrop-core` together (pending merge of [omacom/omarchy-pkgs#1536](https://github.com/omacom/omarchy-pkgs/pull/1536)). Until it lands in Omarchy's package repository, build and install it from this repository's `PKGBUILD`:
-
-```bash
-git clone https://github.com/netmojo-systems/omdrop-plugin.git
-cd omdrop-plugin/omarchy-pkgs/pkgbuilds/omdrop
-makepkg -si
-/usr/bin/omdrop setup       # once per user: adds the widget to the bar
-```
-
-Run `/usr/bin/omdrop setup` the first time so an earlier `~/.local/bin/omdrop` install doesn't shadow it. `setup` asks before replacing an existing plugin copy and moves it to the trash. The radio backend still comes from its own package (`brcmfmac-awdl-dkms`, `omdrop-kait2en-radio`, `omdrop-bcm4360`, or `omdrop-owl`).
-
-### How `omdrop` selects `omdrop-core`
+<summary>How <code>omdrop</code> selects <code>omdrop-core</code></summary>
 
 - `omdrop` (`~/.local/bin/omdrop`, created by `omdrop setup` or the first `omdrop on`) is always the plugin's entry point. `omdrop-core`'s own binary sits at `/usr/lib/omdrop-core/omdrop`, off `PATH`.
 - When `omdrop-core` is installed and meets this release's minimum version, and the backend ships contract v1 hooks (`/usr/lib/omdrop/radio/`), `omdrop` hands every command to `omdrop-core`.
