@@ -39,7 +39,7 @@ _src() { printf '%s/omdrop-plugin-%s' "${srcdir}" "${pkgver}"; }
 _target() { rustc -vV | sed -n 's/^host: //p'; }
 
 # Fixed prefixes for the paths rustc compiles into the binaries, so they name
-# neither the builder's home nor where the build ran (see core/PKGBUILD).
+# neither the builder's home nor where the build ran.
 _cargo_env() {
   export CARGO_HOME="${srcdir}/cargo-home" CARGO_TARGET_DIR="${srcdir}/target"
   local sysroot; sysroot=$(rustc --print sysroot)
@@ -64,6 +64,14 @@ check() {
   cd "$(_src)/core"
   _cargo_env
   cargo test --frozen --release --workspace
+
+  # Without a fixture root even a test build rejects this option.
+  local rc=0
+  OMDROP_CLI_TEST_ROOT="$srcdir" "$srcdir/bin/omdrop" __identity --fixture-keys >/dev/null 2>&1 || rc=$?
+  if (( rc != 2 )); then
+    printf 'Expected the staged CLI to reject --fixture-keys with exit 2, got %s\n' "$rc" >&2
+    return 1
+  fi
 }
 
 package() {
