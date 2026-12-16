@@ -58,7 +58,10 @@ class InstallTests(unittest.TestCase):
         self.command("pacman", r"""
             case "$*" in
               '-Q omdrop') [ -n "${INSTALLED:-}" ] || exit 1; echo "omdrop $INSTALLED" ;;
-              '-Q omdrop-core') [ -n "${STANDALONE:-}" ] || exit 1; echo 'omdrop-core 0.1.20-1' ;;
+              '-Qq omdrop-core')
+                if [ -n "${STANDALONE:-}" ]; then echo omdrop-core
+                elif [ -n "${INSTALLED:-}" ]; then echo omdrop
+                else exit 1; fi ;;
               '-Si omdrop')
                 echo repo >> "$HOME/calls"
                 [ -n "${REPO:-}" ] || exit 1
@@ -166,7 +169,8 @@ class InstallTests(unittest.TestCase):
         self.pins.write_text(f"{SHA}  {self.package}\n")
         for version in [self.wanted, "99.0.0-1"]:
             with self.subTest(version=version):
-                self.install(REPO=version, INSTALLED="0.22.0-1")
+                result = self.install(REPO=version, INSTALLED="0.22.0-1")
+                self.assertNotIn("replaces standalone omdrop-core", result.stdout)
                 self.assertEqual(self.calls, ["repo", "sudo pacman -S --needed omdrop", "omdrop setup"])
 
     def test_old_repository_uses_verified_release_for_this_architecture(self):
@@ -196,7 +200,8 @@ class InstallTests(unittest.TestCase):
         self.assertEqual([call.split()[0] for call in self.calls], ["repo", "build", "omdrop"])
 
     def test_explicit_local_build_reinstalls_same_version_without_downgrading(self):
-        self.install("--local-build", INSTALLED=self.wanted)
+        result = self.install("--local-build", INSTALLED=self.wanted)
+        self.assertNotIn("replaces standalone omdrop-core", result.stdout)
         build, setup = self.calls
         self.assertIn("--install", build)
         self.assertNotIn("--needed", build)

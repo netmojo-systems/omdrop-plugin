@@ -111,7 +111,8 @@ install_package() {
             die "Refusing to downgrade $installed to $wanted. Use a newer checkout."
         fi
     fi
-    if pacman -Q omdrop-core >/dev/null 2>&1; then
+    # pacman also finds providers: the unified package provides omdrop-core.
+    if [ "$(pacman -Qq omdrop-core 2>/dev/null)" = omdrop-core ]; then
         echo 'The omdrop package replaces standalone omdrop-core. Answer y to remove omdrop-core if you want to switch.'
     fi
     if [ "$local_build" = yes ]; then
