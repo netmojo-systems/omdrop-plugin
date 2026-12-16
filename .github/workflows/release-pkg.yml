@@ -21,13 +21,13 @@ permissions:
 jobs:
   build-x86_64:
     runs-on: ubuntu-latest
-    # Official Arch Linux image on Quay (linux/amd64), pinned by digest.
-    container: quay.io/archlinux/archlinux@sha256:2ca52160eacd07ec41ef32f78b19680d32b21e3a04790e1be3b7de53bc461930
+    # Official Arch Linux base-devel image on Quay (base-devel-20261216.0.640284, linux/amd64), pinned by OCI digest.
+    container: quay.io/archlinux/archlinux@sha256:81ff2ebb83a0ba4590eb24cb26779fec57c7abe892bd41c4fbc621b0f42cbbc7
     steps:
       - name: Install build and runtime dependencies
         run: >-
           pacman --disable-sandbox -Syu --noconfirm --needed
-          base-devel git rust openssl polkit systemd iproute2
+          base-devel zstd git rust openssl polkit systemd iproute2
           bash python python-libarchive-c keyutils dbus
 
       - name: Checkout source
@@ -58,6 +58,7 @@ jobs:
           cp omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD omarchy-pkgs/pkgbuilds/omdrop/omdrop.install /tmp/pkgbuild/
 
           pkgver=$(sed -n 's/^pkgver=//p' /tmp/pkgbuild/PKGBUILD)
+          pkgrel=$(sed -n 's/^pkgrel=//p' /tmp/pkgbuild/PKGBUILD)
           if [ "${EVENT}" != "pull_request" ] && [ "${TAG}" != "v${pkgver}" ]; then
             echo "error: tag ${TAG} does not match PKGBUILD pkgver v${pkgver}" >&2
             exit 1
@@ -69,11 +70,11 @@ jobs:
           sed -i "s/^sha256sums=.*/sha256sums=('${tar_sha}')/" /tmp/pkgbuild/PKGBUILD
 
           chown -R builder:builder /tmp/pkgbuild /tmp/out
-          su builder -c "cd /tmp/pkgbuild && PKGDEST=/tmp/out makepkg --cleanbuild --force"
+          su builder -c "cd /tmp/pkgbuild && PKGDEST=/tmp/out PKGEXT='.pkg.tar.zst' makepkg --cleanbuild --force"
 
           cd /tmp/out
-          pkg=$(ls omdrop-*.pkg.tar.zst | head -n 1)
-          test -n "$pkg"
+          pkg="omdrop-${pkgver}-${pkgrel}-${ARCH}.pkg.tar.zst"
+          test -f "$pkg"
           bsdtar -xOf "$pkg" .PKGINFO | grep -qx "arch = ${ARCH}" || {
             echo "error: built package ${pkg} does not match expected arch ${ARCH}" >&2
             bsdtar -xOf "$pkg" .PKGINFO | grep '^arch =' >&2 || true
@@ -166,7 +167,7 @@ jobs:
             -v /tmp/pkgbuild:/pkgbuild \
             -v /tmp/out:/out \
             archlinuxarm-verified:local \
-            /bin/bash -ceu '
+            /bin/bash -euo pipefail -c '
               if [ ! -s /etc/resolv.conf ]; then
                 rm -f /etc/resolv.conf
                 printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
@@ -175,16 +176,18 @@ jobs:
               pacman-key --populate archlinuxarm
               pacman --disable-sandbox -Syu --noconfirm --needed \
                 --ignore "linux-aarch64,linux-firmware*" \
-                base-devel git rust openssl polkit systemd iproute2 \
+                base-devel zstd git rust openssl polkit systemd iproute2 \
                 bash python python-libarchive-c keyutils dbus
 
+              pkgver=$(sed -n "s/^pkgver=//p" /pkgbuild/PKGBUILD)
+              pkgrel=$(sed -n "s/^pkgrel=//p" /pkgbuild/PKGBUILD)
               useradd --create-home builder
               chown -R builder:builder /pkgbuild /out
-              su builder -c "cd /pkgbuild && PKGDEST=/out makepkg --cleanbuild --force"
+              su builder -c "cd /pkgbuild && PKGDEST=/out PKGEXT=.pkg.tar.zst makepkg --cleanbuild --force"
 
               cd /out
-              pkg=$(ls omdrop-*.pkg.tar.zst | head -n 1)
-              test -n "$pkg"
+              pkg="omdrop-${pkgver}-${pkgrel}-aarch64.pkg.tar.zst"
+              test -f "$pkg"
               bsdtar -xOf "$pkg" .PKGINFO | grep -qx "arch = aarch64" || {
                 echo "error: built package ${pkg} does not match expected arch aarch64" >&2
                 bsdtar -xOf "$pkg" .PKGINFO | grep "^arch =" >&2 || true
