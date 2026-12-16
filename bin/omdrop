@@ -1733,7 +1733,7 @@ tmp=\$(mktemp -d $cache_q/build.XXXXXX)
 chmod 700 \"\$tmp\"
 trap 'rm -rf \"\$tmp\"' EXIT
 cp $proj_q/omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD $proj_q/omarchy-pkgs/pkgbuilds/omdrop/omdrop.install \"\$tmp/\"
-git -C $proj_q archive --format=tar.gz --prefix=omdrop-plugin-${pkgver}/ HEAD > \"\$tmp/omdrop-${pkgver}.tar.gz\"
+tar -C $proj_q --exclude=.git --exclude=./core/target --transform=\"s,^\\.,omdrop-plugin-${pkgver},\" -czf \"\$tmp/omdrop-${pkgver}.tar.gz\" .
 tar_sha=\$(sha256sum \"\$tmp/omdrop-${pkgver}.tar.gz\" | awk '{print \$1}')
 sed -i \"s/^sha256sums=.*/sha256sums=('\$tar_sha')/\" \"\$tmp/PKGBUILD\"
 echo 'Building omdrop $pkg_want from this plugin.'

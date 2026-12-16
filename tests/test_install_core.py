@@ -277,6 +277,8 @@ exit 0
         builds = re.findall(r"^.*\bmakepkg\b.*$", out, re.M)
         self.assertEqual(len(builds), 1, out)
         self.assertIn("omarchy-pkgs/pkgbuilds/omdrop/PKGBUILD", out)
+        self.assertIn("tar -C ", out)
+        self.assertNotIn("git -C ", out)
         self.assertIn('makepkg --dir "$tmp"', builds[0])
         self.assertIn("--install", builds[0])
         # The build tree goes to a private temp dir under the cache, never into the clone.
