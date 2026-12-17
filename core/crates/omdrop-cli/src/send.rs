@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -573,11 +572,7 @@ fn choose_peer(to: &str, payload: &[String]) -> String {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     let by_name = !want.is_empty() && !want.contains(':') && !full_mac;
     let (listing, rc) = if by_name {
-        let (listing, rc, latched) = find_by_name(&want, to);
-        if let Some(mac) = latched {
-            return mac;
-        }
-        (listing, rc)
+        find_by_name(&want, to)
     } else {
         let mut list = sender_cmd();
         list.arg("--list");
@@ -679,9 +674,9 @@ fn choose_peer(to: &str, payload: &[String]) -> String {
 /// advertising together (TERM, then KILL two seconds later). Each pass takes
 /// the named-lookup turn, waiting out another program's lookup first.
 ///
-/// Only the bundled sender guarantees one row per peer: wait for the full
-/// listing before choosing a partial match or trusting an override.
-fn find_by_name(want: &str, shown: &str) -> (String, i32, Option<String>) {
+/// A pass always runs to its end: two devices can answer to the same name,
+/// and only the whole listing shows whether one did.
+fn find_by_name(want: &str, shown: &str) -> (String, i32) {
     let c = ctx();
     let start = Instant::now();
     let deadline = start + Duration::from_secs(c.name_wait);
@@ -689,7 +684,6 @@ fn find_by_name(want: &str, shown: &str) -> (String, i32, Option<String>) {
     let mut row_of: HashMap<String, String> = HashMap::new();
     let mut said: HashMap<String, ()> = HashMap::new();
     let mut found = false;
-    let mut latched: Option<String> = None;
     let mut passes = 0;
     let mut said_waiting = false;
     let mut note_at = start;
@@ -733,12 +727,7 @@ fn find_by_name(want: &str, shown: &str) -> (String, i32, Option<String>) {
                     if said.insert(row.mac.clone(), ()).is_none() {
                         outln!("Heard from {}.", row.name);
                     }
-                    let name = row.name.to_lowercase();
-                    if c.core_sender && name == want {
-                        latched = Some(row.mac);
-                        return ControlFlow::Break(());
-                    }
-                    if name.contains(want) {
+                    if row.name.to_lowercase().contains(want) {
                         found = true;
                     }
                 }
@@ -746,11 +735,9 @@ fn find_by_name(want: &str, shown: &str) -> (String, i32, Option<String>) {
                 other.push_str(line);
                 other.push('\n');
             }
-            ControlFlow::Continue(())
         });
         drop(turn);
         let rc = match pass {
-            Pass::Selected => break,
             Pass::Done(rc) => rc,
             Pass::TimedOut => {
                 // A truncated pass cannot establish uniqueness, even if a
@@ -798,27 +785,22 @@ fn find_by_name(want: &str, shown: &str) -> (String, i32, Option<String>) {
             c.name_wait
         ));
     }
-    if latched.is_some() {
-        return (String::new(), 0, latched);
-    }
     let listing = order
         .iter()
         .map(|m| row_of[m].clone())
         .collect::<Vec<_>>()
         .join("\n");
     let rc = if order.is_empty() { 1 } else { 0 };
-    (listing, rc, latched)
+    (listing, rc)
 }
 
 enum Pass {
     Done(i32),
     TimedOut,
-    /// `on_line` chose a device and the pass was stopped.
-    Selected,
 }
 
-/// Use a separate session so cancellation or an early match also stops the advert.
-fn name_pass(deadline: Instant, on_line: &mut dyn FnMut(&str) -> ControlFlow<()>) -> Pass {
+/// Use a separate session so a cancel or the deadline also stops the advert.
+fn name_pass(deadline: Instant, on_line: &mut dyn FnMut(&str)) -> Pass {
     let mut cmd = sender_cmd();
     cmd.args(["--list", "--names", "--stream"]);
     let Ok((read, write)) = pipe() else {
@@ -835,7 +817,7 @@ fn name_pass(deadline: Instant, on_line: &mut dyn FnMut(&str) -> ControlFlow<()>
     let mut child: Child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            let _ = on_line(&format!(
+            on_line(&format!(
                 "omdrop: {}: {e}",
                 cmd.get_program().to_string_lossy()
             ));
@@ -850,12 +832,7 @@ fn name_pass(deadline: Instant, on_line: &mut dyn FnMut(&str) -> ControlFlow<()>
     loop {
         match reader.read_line(Some(deadline)) {
             Read1::Signal => cancelled(Some(&mut child)),
-            Read1::Line(l) => {
-                if on_line(&String::from_utf8_lossy(&l)).is_break() {
-                    stop_group(&mut child);
-                    return Pass::Selected;
-                }
-            }
+            Read1::Line(l) => on_line(&String::from_utf8_lossy(&l)),
             Read1::Eof => break,
             Read1::Timeout => {
                 stop_group(&mut child);
