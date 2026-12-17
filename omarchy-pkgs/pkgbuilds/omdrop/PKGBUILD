@@ -33,7 +33,7 @@ options=('!lto' '!debug')
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")
 # Filled in after the tag is pushed: the tagged commit cannot carry its own archive's hash.
-sha256sums=()
+sha256sums=('fe82bef3fd4ace379b84029b1ed7bfab9eeff75a684ada97706a1fc1cb82184d')
 
 _src() { printf '%s/omdrop-plugin-%s' "${srcdir}" "${pkgver}"; }
 _target() { rustc -vV | sed -n 's/^host: //p'; }
