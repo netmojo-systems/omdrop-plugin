@@ -32,7 +32,7 @@ conflicts=('omdrop-core')
 options=('!lto' '!debug')
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")
-# Filled in after the tag is pushed: the tagged commit cannot carry its own archive's hash.
+# Pinned after the tag is pushed, as a tagged commit cannot carry its own archive's hash; until then makepkg refuses to build.
 sha256sums=()
 
 _src() { printf '%s/omdrop-plugin-%s' "${srcdir}" "${pkgver}"; }
