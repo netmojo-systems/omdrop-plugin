@@ -146,7 +146,7 @@ Aliases: `start` = `on`, `stop` = `off`, `list` = `peers`, `vis`/`viz` = `visibi
 <details>
 <summary>Lookup rules, progress output, environment variables, and agent skill details</summary>
 
-- **Exact-match selection:** the bundled sender chooses the first device whose whole name matches as soon as it answers. Partial matches and other senders wait for the full lookup. Use `--to ADDRESS` to distinguish devices with the same name.
+- **Name selection:** a send waits for the full lookup, then prefers the device whose whole name matches. If two devices share that name, or a partial name matches several, it sends nothing and lists `--to ADDRESS` for each.
 - **Progress output:** `omdrop send` writes `\r<sent> / <total> bytes` to stderr (at most every 100 ms and at completion), matching `owly send` for file-manager progress bars.
 - **`OMDROP_NAME_WAIT`:** sets the discovery timeout in decimal seconds (`1`–`2147483647`, default `120`; stopping lookup processes can take up to 2 s more). `--wait` controls the separate receiver-wake wait after discovery.
 - **`OMDROP_UPLOAD_RTO_CAP=1`:** caps TCP resend backoff during uploads at 1.3 s and gives up after 120 s without acknowledgement (default off; requires Linux 6.15+). `0`, empty, or unset leaves TCP untouched; other values are refused.

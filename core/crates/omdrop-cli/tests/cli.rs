@@ -1382,7 +1382,7 @@ enum Sender {
     Override,
 }
 
-/// Only the `send-to-peer` installed beside the CLI guarantees one line per name.
+/// A named send through the `send-to-peer` installed beside the CLI, or an override.
 fn first_send(name: &str, sender: Sender, env: &[(&str, &str)]) -> (Output, String) {
     let f = Fixture::new();
     let file = f.root.join("photo.jpg");
@@ -1431,19 +1431,46 @@ fn assert_pending_stopped(ev: &str) {
 }
 
 #[test]
-fn a_clean_sender_sends_to_the_first_exact_name_without_waiting_for_the_rest() {
-    let (out, ev) = first_send("Hume", Sender::Sibling, &[]);
+fn a_clean_sender_finishes_the_lookup_before_sending_to_an_exact_name() {
+    let (out, ev) = first_send("Hume", Sender::Sibling, &[("PENDING_SECS", "1")]);
     assert_eq!(out.status.code(), Some(0), "{}{ev}", text(&out.stderr));
     let sent: Vec<&str> = ev.lines().filter(|l| l.starts_with("sent ")).collect();
     assert_eq!(sent.len(), 1, "{ev}");
     assert!(sent[0].contains("22:8b:38:31:89:4e"), "{ev}");
-    // The pending peer would have held the lookup for 30 s, to its end.
-    assert!(
-        !ev.contains("lookup-end"),
-        "the lookup ran to its end:\n{ev}"
-    );
-    // The lookup's session was stopped before the send began.
+    assert!(first(&ev, "lookup-end") < first(&ev, "sent "), "{ev}");
     assert_pending_stopped(&ev);
+}
+
+#[test]
+fn a_clean_sender_refuses_two_devices_answering_the_same_exact_name() {
+    // The second "hume" answers after the first, as a later device would.
+    let late = "f2:f2:ee:c4:5a:f7   -60 dBm  [fe80::3%awdl0]:8770  hume";
+    let (out, ev) = first_send(
+        "hume",
+        Sender::Sibling,
+        &[("PENDING_SECS", "1"), ("LATE_ROW", late)],
+    );
+    assert_ne!(out.status.code(), Some(0), "{ev}");
+    let err = text(&out.stderr);
+    assert!(err.contains("Several devices match \"hume\""), "{err}");
+    assert!(err.contains("omdrop send --to 22:8b:38:31:89:4e"), "{err}");
+    assert!(err.contains("omdrop send --to f2:f2:ee:c4:5a:f7"), "{err}");
+    assert!(ev.contains("lookup-end"), "{ev}");
+    assert!(!ev.contains("sent "), "{ev}");
+}
+
+#[test]
+fn a_lookup_that_times_out_after_an_exact_answer_sends_nothing() {
+    // "hume" answers at once, but the lookup outlives OMDROP_NAME_WAIT.
+    let (out, ev) = first_send(
+        "hume",
+        Sender::Sibling,
+        &[("PENDING_SECS", "10"), ("OMDROP_NAME_WAIT", "1")],
+    );
+    assert_ne!(out.status.code(), Some(0), "{ev}");
+    let err = text(&out.stderr);
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert!(!ev.contains("sent "), "{ev}");
 }
 
 #[test]

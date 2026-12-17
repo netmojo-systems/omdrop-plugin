@@ -41,8 +41,6 @@ pub struct Ctx {
     pub runtime: PathBuf,
     pub discoverable: PathBuf,
     pub sender: PathBuf,
-    /// The sender is core's own `send-to-peer`, which cleans every peer name onto one row.
-    pub core_sender: bool,
     pub receiver: PathBuf,
     pub name_wait: u64,
     plugin: OnceLock<Option<PathBuf>>,
@@ -73,7 +71,6 @@ impl Ctx {
             .unwrap_or_else(|| Path::new(LIBEXEC).join("omdrop-radio"));
         let native_sender = helpers.join("send-to-peer");
         let sender = env_nonempty("OMDROP_SENDER").map(PathBuf::from);
-        let core_sender = sender.as_ref().is_none_or(|path| path == &native_sender);
         let receiver = helpers.join("omdrop-receiver");
 
         Self {
@@ -85,7 +82,6 @@ impl Ctx {
             runtime,
             discoverable,
             sender: sender.unwrap_or(native_sender),
-            core_sender,
             receiver,
             name_wait: name_wait(std::env::var("OMDROP_NAME_WAIT").ok().as_deref()),
             plugin: OnceLock::new(),
