@@ -10,7 +10,7 @@
 # directory. The CLI lives on PATH; only the radio helper runs under polkit.
 
 pkgname=omdrop
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc="AirDrop for Omarchy: send and receive files with nearby Apple devices (bar widget, omdrop command, omdrop-core)"
 arch=('aarch64' 'x86_64')
@@ -32,8 +32,8 @@ conflicts=('omdrop-core')
 options=('!lto' '!debug')
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")
-# Filled in after the tag is pushed: the tagged commit cannot carry its own archive's hash.
-sha256sums=('fe82bef3fd4ace379b84029b1ed7bfab9eeff75a684ada97706a1fc1cb82184d')
+# Pinned after the tag is pushed, as a tagged commit cannot carry its own archive's hash; until then makepkg refuses to build.
+sha256sums=()
 
 _src() { printf '%s/omdrop-plugin-%s' "${srcdir}" "${pkgver}"; }
 _target() { rustc -vV | sed -n 's/^host: //p'; }
