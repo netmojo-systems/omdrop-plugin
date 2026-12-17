@@ -203,7 +203,7 @@ pub struct Options {
 }
 
 /// `OMDROP_UPLOAD_RTO_CAP`'s value when it is unset or empty.
-const UPLOAD_RTO_CAP_DEFAULT: bool = false;
+const UPLOAD_RTO_CAP_DEFAULT: bool = true;
 
 /// `OMDROP_UPLOAD_RTO_CAP`: `1` turns the Upload's retransmission cap on, `0` off.
 fn upload_rto_cap(v: Option<&str>) -> Result<bool, String> {
