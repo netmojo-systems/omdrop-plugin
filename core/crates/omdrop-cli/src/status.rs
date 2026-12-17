@@ -137,7 +137,10 @@ pub struct Radio {
 
 pub fn radio_status() -> Option<Radio> {
     let d = &ctx().discoverable;
-    if !is_executable(d) {
+    if !is_executable(d)
+        || (d == Path::new("/usr/lib/omdrop-core/omdrop-radio")
+            && !is_executable(Path::new("/usr/lib/omdrop/radio/probe")))
+    {
         return None;
     }
     let (_, out) = capture(d, &["status", "--json"]);
@@ -177,10 +180,9 @@ struct StatusJson {
     /// Who may send, with the allow-list size so the panel can warn that an
     /// empty list refuses everybody.
     visibility: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    receive_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    open_links: Option<String>,
+    receive_mode: &'static str,
+    open_links: &'static str,
+    version: &'static str,
     senders: usize,
 }
 
@@ -222,8 +224,9 @@ pub fn cmd_status(args: &[String]) -> i32 {
             rx_proven: radio.as_ref().is_some_and(|r| r.rx_proven),
             sound: sound_on(),
             visibility: visibility().to_string(),
-            receive_mode: ctx().receiver.as_ref().map(|_| receive_mode().to_string()),
-            open_links: ctx().receiver.as_ref().map(|_| open_links().to_string()),
+            receive_mode: receive_mode(),
+            open_links: open_links(),
+            version: env!("CARGO_PKG_VERSION"),
             senders: sender_count(),
         };
         outln!("{}", py_json(&st));
@@ -272,14 +275,8 @@ pub fn cmd_status(args: &[String]) -> i32 {
             "Receiving as \"{name}\" -- {window}, but NOT visible: the radio side is not advertising"
         ),
         None => {
-            let c = ctx();
-            let shown = c
-                .discoverable
-                .strip_prefix(&c.proj)
-                .unwrap_or(&c.discoverable);
             outln!(
-                "Receiving as \"{name}\" -- {window} (cannot tell if anyone can see us: {} is missing)",
-                shown.display()
+                "Receiving as \"{name}\" -- {window} (cannot tell if anyone can see us: radio support is missing)"
             );
         }
     }
@@ -709,9 +706,6 @@ pub fn cmd_receive_mode(args: &[String]) -> i32 {
     if args.len() != 1 || !matches!(args[0].as_str(), "auto" | "ask") {
         die("usage: omdrop receive-mode [auto|ask]");
     }
-    if ctx().receiver.is_none() {
-        die("receive confirmation requires omdrop-core's Rust receiver");
-    }
     save_receiver_setting("receive-mode", &args[0], "receive mode");
     0
 }
@@ -732,9 +726,6 @@ pub fn cmd_open_links(args: &[String]) -> i32 {
     }
     if args.len() != 1 || !matches!(args[0].as_str(), "always" | "never" | "contacts") {
         die("usage: omdrop open-links [always|never|contacts]");
-    }
-    if ctx().receiver.is_none() {
-        die("opening received links requires omdrop-core's Rust receiver");
     }
     let was = open_links();
     save_receiver_setting("open-links", &args[0], "the open-links setting");

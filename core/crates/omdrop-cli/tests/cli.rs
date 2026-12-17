@@ -1,10 +1,5 @@
-//! The plugin tests that sliced functions out of the bash and ran them in a
-//! harness (test_window_arming, test_start_cleanup, test_off_during_send,
-//! test_once_shutdown) cannot run against a binary. These are the same
-//! checks against `omdrop` itself, with systemd, pkexec, the radio helper
-//! and the identity commands stubbed on PATH. Nothing here touches the real
-//! session: HOME, XDG_* and the runtime directory are temporary, and every
-//! program that could reach the desktop is a stub that only logs.
+//! Run the native CLI and its identity children with private home, configuration,
+//! runtime and keyring state. Stubs stand in for the desktop, radio and 1Password.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -17,22 +12,11 @@ struct Fixture {
     omdrop: PathBuf,
 }
 
-const TEMPLATE: &str = "[Service]\nWorkingDirectory=@PLUGIN_DIR@\nExecStart=/usr/bin/python3 @PLUGIN_DIR@/bin/airdrop-serve.py --iface awdl0 --port 8771\n";
-
-/// Stands in for identity.py under OMDROP_IMPLEMENTATION=python, as the bash harness's
-/// `id_py` did: `window` answers with $IDENTITY.
-const FAKE_IDENTITY: &str = r#"import os, sys
-cmd = sys.argv[1]
-if cmd == "begin":
-    print("seq=0")
-elif cmd == "window":
-    print(os.environ.get("IDENTITY", "source=self-signed"))
-elif cmd.startswith("stop-"):
-    with open(os.environ["CAPTURE"], "a") as f:
-        f.write(f"identity {cmd}\n")
-elif cmd == "ensure-self-signed":
-    sys.exit(1)
-"#;
+const TEMPLATE: &str =
+    "[Service]\nWorkingDirectory=@PLUGIN_DIR@\nExecStart=@RECEIVER@ --iface awdl0 --port 8771\n";
+const PLUGIN: &str = "home/.config/omarchy/plugins/netmojo.omdrop";
+const UNIT: &str = "home/.config/systemd/user/airdrop-receiver.service";
+const SELF_SIGNED: &str = "source=self-signed\n";
 
 /// Write an executable without this test process ever holding it open for
 /// writing. Tests run in parallel and fork; a fork made while we held the
@@ -64,12 +48,11 @@ fn write_exec(path: &Path, body: &str) {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
         let bin = root.join("bin");
-        let plugin = root.join("plugins/netmojo.omdrop");
+        let plugin = root.join(PLUGIN);
         for d in [
             bin.clone(),
-            plugin.join("bin"),
             plugin.join("share"),
             plugin.join("skills/omdrop"),
             root.join("home"),
@@ -79,11 +62,30 @@ impl Fixture {
         }
         std::fs::write(plugin.join("manifest.json"), r#"{"version": "9.9.9"}"#).unwrap();
         std::fs::write(plugin.join("share/airdrop-receiver.service"), TEMPLATE).unwrap();
-        std::fs::write(plugin.join("bin/airdrop-serve.py"), "").unwrap();
-        std::fs::write(plugin.join("bin/identity.py"), FAKE_IDENTITY).unwrap();
         std::fs::write(plugin.join("skills/omdrop/SKILL.md"), "skill\n").unwrap();
-        let omdrop = plugin.join("bin/omdrop");
-        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_omdrop"), &omdrop).unwrap();
+        let omdrop = std::fs::canonicalize(env!("CARGO_BIN_EXE_omdrop")).unwrap();
+        // Refuse to exercise the identity lifecycle with a non-test build:
+        // it would look up the real home via getpwuid, regardless of HOME.
+        static ISOLATED: std::sync::Once = std::sync::Once::new();
+        ISOLATED.call_once(|| {
+            let out = Command::new(&omdrop)
+                .args(["__identity", "--fixture-keys"])
+                .env_clear()
+                .env("OMDROP_CLI_TEST_ROOT", &root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                Path::new(text(&out.stdout).trim()),
+                root.join("home/.omdrop/keys"),
+                "{out:?}"
+            );
+        });
+        // Exercise native creation and reuse without generating a new RSA key
+        // in every test. Neither endpoint performs TLS against this fixture.
+        write_exec(
+            &bin.join("openssl"),
+            "#!/bin/sh\n[ \"$1\" = req ] || exit 1\nprintf key > key.pem\nprintf cert > certificate.pem\n",
+        );
 
         let log = r#"printf '%s\n' "$(basename "$0") $*" >> "$CAPTURE""#;
         // Every unit answers is-active with $ACTIVE, except the watcher
@@ -91,12 +93,42 @@ impl Fixture {
         // the watcher removes; its text is the watcher's InvocationID) and the
         // services of a window's two deadlines ($CLOSING). The watcher runs
         // `watch $WATCH_ARGS`, or `watch` and the text of $WATCH_FLAG.args;
-        // $WINDOW_LEFT is the seconds left on the window's timer.
+        // $WINDOW_END is the timer deadline in monotonic seconds.
         write_exec(
             &bin.join("systemctl"),
             &format!(
-                "#!/bin/sh\n{log}\ncase \"$*\" in\n  *\" is-active \"*omdrop-watch.service*) s=${{WATCHING:-inactive}}; [ -n \"$WATCH_FLAG\" ] && {{ [ -e \"$WATCH_FLAG\" ] && s=active || s=inactive; }} ;;\n  *\" is-active \"*omdrop-window.service*|*\" is-active \"*omdrop-identity-expiry.service*) s=${{CLOSING:-inactive}} ;;\n  *\" is-active \"*) s=${{ACTIVE:-inactive}} ;;\n  *\" stop omdrop-watch.service\"*) [ -n \"$WATCH_FLAG\" ] && rm -f \"$WATCH_FLAG\"; exit 0 ;;\n  *\" show omdrop-watch.service -p InvocationID \"*) [ -n \"$WATCH_FLAG\" ] && cat \"$WATCH_FLAG\" 2>/dev/null; exit 0 ;;\n  *\" show omdrop-watch.service \"*) a=$WATCH_ARGS; [ -n \"$WATCH_FLAG\" ] && [ -e \"$WATCH_FLAG.args\" ] && a=$(cat \"$WATCH_FLAG.args\"); {{ [ -n \"$WATCHING\" ] || [ -e \"$WATCH_FLAG\" ]; }} && echo \"{{ argv[]=/x/omdrop watch $a ; }}\"; exit 0 ;;\n  *\" show omdrop-window.timer \"*) [ -n \"$WINDOW_LEFT\" ] && python3 -c \"import time; print(int(time.monotonic()) + $WINDOW_LEFT)\"; exit 0 ;;\n  *\" start \"*) exit \"${{START_RC:-0}}\" ;;\n  *\" restart \"*) exit \"${{RESTART_RC:-0}}\" ;;\n  *) exit 0 ;;\nesac\necho \"$s\"\n[ \"$s\" = active ]\n"
+                r#"#!/bin/sh
+{log}
+case "$*" in
+  *" is-active "*omdrop-watch.service*)
+    s=${{WATCHING:-inactive}}
+    [ -n "$WATCH_FLAG" ] && {{ [ -e "$WATCH_FLAG" ] && s=active || s=inactive; }} ;;
+  *" is-active "*omdrop-window.service*|*" is-active "*omdrop-identity-expiry.service*) s=${{CLOSING:-inactive}} ;;
+  *" is-active "*) s=${{ACTIVE:-inactive}} ;;
+  *" stop omdrop-watch.service"*) [ -n "$WATCH_FLAG" ] && rm -f "$WATCH_FLAG"; exit 0 ;;
+  *" stop airdrop-receiver.service"*)
+    dir="$XDG_RUNTIME_DIR/omdrop"
+    printf 'receiver-stop %s %s\n' "$(cat "$dir/state" 2>/dev/null)" "$(cat "$dir/window" 2>/dev/null)" >> "$CAPTURE"
+    exit 0 ;;
+  *" show omdrop-watch.service -p InvocationID "*) [ -n "$WATCH_FLAG" ] && cat "$WATCH_FLAG" 2>/dev/null; exit 0 ;;
+  *" show omdrop-watch.service "*)
+    a=$WATCH_ARGS
+    [ -n "$WATCH_FLAG" ] && [ -e "$WATCH_FLAG.args" ] && a=$(cat "$WATCH_FLAG.args")
+    {{ [ -n "$WATCHING" ] || [ -e "$WATCH_FLAG" ]; }} && echo "{{ argv[]=/x/omdrop watch $a ; }}"
+    exit 0 ;;
+  *" show omdrop-window.timer "*) echo "$WINDOW_END"; exit 0 ;;
+  *" start "*) exit "${{START_RC:-0}}" ;;
+  *" restart "*) exit "${{RESTART_RC:-0}}" ;;
+  *) exit 0 ;;
+esac
+echo "$s"
+[ "$s" = active ]
+"#
             ),
+        );
+        write_exec(
+            &bin.join("systemd-analyze"),
+            "#!/bin/sh\n[ \"$1\" = timespan ] || exit 1\nprintf 'Input: %s\\nus: %s000000\\n' \"$2\" \"$2\"\n",
         );
         write_exec(
             &bin.join("systemd-run"),
@@ -107,7 +139,20 @@ impl Fixture {
         write_exec(
             &bin.join("pkexec"),
             &format!(
-                "#!/bin/sh\n{log}\nprintf 'pkexec-ulimit %s\\n' \"$(ulimit -Hc)\" >> \"$CAPTURE\"\n[ \"$1\" = --disable-internal-agent ] && exit 1\n[ \"$2\" = stop ] && [ -n \"$RADIO_STOP_SLEEP\" ] && sleep \"$RADIO_STOP_SLEEP\"\n[ \"$2\" = start ] || exit 0\n[ -n \"$RADIO_SLEEP\" ] && sleep \"$RADIO_SLEEP\"\n[ \"${{RADIO_RC:-0}}\" = 0 ] && exit 0\necho '12:00:08Z supervisor did not start' >&2\nexit \"$RADIO_RC\"\n"
+                r#"#!/bin/sh
+{log}
+printf 'pkexec-ulimit %s\n' "$(ulimit -Hc)" >> "$CAPTURE"
+[ "$1" = --disable-internal-agent ] && exit 1
+if [ "$2" = stop ] && [ -n "$RADIO_STOP_SLEEP" ]; then
+  sleep "$RADIO_STOP_SLEEP"
+  [ -f "$XDG_RUNTIME_DIR/omdrop/window" ] && echo 'radio stopped with identity' >> "$CAPTURE"
+fi
+[ "$2" = start ] || exit 0
+[ -n "$RADIO_SLEEP" ] && sleep "$RADIO_SLEEP"
+[ "${{RADIO_RC:-0}}" = 0 ] && exit 0
+echo '12:00:08Z supervisor did not start' >&2
+exit "$RADIO_RC"
+"#
             ),
         );
         write_exec(
@@ -122,6 +167,8 @@ impl Fixture {
             "uwsm-app",
             "wl-copy",
             "omarchy-notification-send",
+            "omarchy-shell",
+            "omarchy-plugin-enable",
             "update-desktop-database",
             "update-mime-database",
             "xdg-mime",
@@ -142,12 +189,12 @@ impl Fixture {
             &helper,
             "#!/bin/sh\nif [ -n \"$VISIBLE\" ]; then echo '{\"visible\":true}'; else echo '{\"visible\":false}'; fi\n",
         );
-        // send-to-peer: its help, one peer, and a send that says it is asking.
+        // send-to-peer: one peer and a send that says it is asking.
         // HOLD_STDERR leaves a process of another session holding its stderr;
         // UPLOADING stops partway through an upload.
         write_exec(
             &root.join("sender"),
-            "#!/bin/sh\ncase \"$1\" in\n  --help) echo '  [file ...] --url --names --stream'; exit 0 ;;\n  --list) echo 'e2:9d:03:6c:58:23   -47 dBm  [fe80::1%awdl0]:8770  Studio Mac'; exit 0 ;;\nesac\nprintf 'sender-helper %s\\n' \"$OMDROP_DISCOVERABLE\" >> \"$CAPTURE\"\necho '+0.41s FOUND x at y; asking'\n[ -n \"$HOLD_STDERR\" ] && (setsid sleep 8 >/dev/null &)\n[ -n \"$UPLOADING\" ] && { echo '+0.50s UPLOAD progress 65536/52428800'; exec sleep 8; }\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  --list) echo 'e2:9d:03:6c:58:23   -47 dBm  [fe80::1%awdl0]:8770  Studio Mac'; exit 0 ;;\nesac\nprintf 'sender-helper %s\\n' \"$OMDROP_DISCOVERABLE\" >> \"$CAPTURE\"\necho '+0.41s FOUND x at y; asking'\n[ -n \"$HOLD_STDERR\" ] && (setsid sleep 8 >/dev/null &)\n[ -n \"$UPLOADING\" ] && { echo '+0.50s UPLOAD progress 65536/52428800'; exec sleep 8; }\nexit 0\n",
         );
         let capture = root.join("events");
         std::fs::write(&capture, "").unwrap();
@@ -158,6 +205,17 @@ impl Fixture {
             helper,
             omdrop,
         }
+    }
+
+    fn window(&self, identity: &str) {
+        std::fs::create_dir_all(self.root.join("run/omdrop")).unwrap();
+        std::fs::write(self.root.join("run/omdrop/window"), identity).unwrap();
+    }
+
+    fn assert_closed(&self) {
+        assert!(!self.root.join("run/omdrop/window").try_exists().unwrap());
+        let state = std::fs::read_to_string(self.root.join("run/omdrop/state")).unwrap();
+        assert!(state.lines().any(|l| l == "seq=1"), "{state}");
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -182,7 +240,8 @@ impl Fixture {
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("OMDROP_DISCOVERABLE", &self.helper)
             .env("OMDROP_SENDER", self.root.join("no-sender"))
-            .env("OMDROP_IMPLEMENTATION", "python")
+            .env("OMDROP_PACKAGE_ROOT", self.root.join("usr"))
+            .env("OMDROP_CLI_TEST_ROOT", &self.root)
             .env("CAPTURE", &self.capture);
         cmd
     }
@@ -211,18 +270,6 @@ fn last(events: &str, needle: &str) -> usize {
 }
 
 #[test]
-fn an_unknown_implementation_is_refused_before_anything_runs() {
-    let f = Fixture::new();
-    let (out, ev) = f.run(&["on", "10m"], &[("OMDROP_IMPLEMENTATION", "pyhton")]);
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        "omdrop: OMDROP_IMPLEMENTATION must be python or rust, not \"pyhton\"\n"
-    );
-    assert!(!ev.contains("pkexec"), "{ev}");
-}
-
-#[test]
 fn the_window_is_named_before_the_radio_comes_up() {
     let f = Fixture::new();
     let (out, ev) = f.run(&["on", "10m"], &[]);
@@ -235,6 +282,11 @@ fn the_window_is_named_before_the_radio_comes_up() {
         first(&ev, "watch --window 10m") < first(&ev, "pkexec"),
         "{ev}"
     );
+    let (out, _) = f.run(&["identity", "status", "--json"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let identity: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(identity["self_signed"], true);
+    assert_eq!(identity["window"], "self-signed");
 }
 
 #[test]
@@ -288,22 +340,34 @@ fn a_radio_that_will_not_start_leaves_no_window_behind() {
         "supervisor did not start"
     );
     assert_eq!(ev.matches("stop omdrop-window.timer").count(), 2, "{ev}");
-    assert!(ev.contains("identity stop-end"), "{ev}");
+    f.assert_closed();
     assert!(!ev.contains("on-active"), "{ev}");
+}
+
+// A repeated `on` keeps the original absolute deadline, even without a
+// fresh fetch or a cached key in this process.
+fn password_window(f: &Fixture) -> u64 {
+    let expiry = unix_millis() / 1000 + 3600;
+    f.window(&format!(
+        "source=1password\nfetch_id=0123456789abcdef0123456789abcdef\nhard_expiry={expiry}\n"
+    ));
+    expiry
 }
 
 #[test]
 fn a_1password_window_arms_its_hard_expiry_before_anything_starts() {
     let f = Fixture::new();
-    let (_, ev) = f.run(
-        &["on", "10m"],
-        &[("IDENTITY", "source=1password\nexpiry_in=3600")],
-    );
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    assert!(ev.contains("--on-active=3600s "), "{ev}");
+    let expiry = password_window(&f);
+    let (out, ev) = f.run(&["on", "10m"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let now = unix_millis() / 1000;
+    let span: u64 = ev
+        .split("--on-active=")
+        .nth(1)
+        .and_then(|rest| rest.split_once("s "))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no expiry span in:\n{ev}"));
+    assert!((expiry.saturating_sub(now)..=3600).contains(&span), "{ev}");
     // And on the wall clock, which keeps counting while the computer sleeps.
     let at: u64 = ev
         .split("--on-calendar=@")
@@ -312,12 +376,12 @@ fn a_1password_window_arms_its_hard_expiry_before_anything_starts() {
         .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| panic!("no calendar time in:\n{ev}"));
     assert!(
-        (now + 3595..=now + 3600).contains(&at),
-        "{at} vs {now}\n{ev}"
+        (expiry..=now + span).contains(&at),
+        "{at} vs {expiry}\n{ev}"
     );
     assert!(ev.contains(" --unit=omdrop-identity-expiry "), "{ev}");
     assert!(
-        first(&ev, "omdrop-identity-expiry") < first(&ev, "pkexec"),
+        first(&ev, "--unit=omdrop-identity-expiry ") < first(&ev, "--unit=omdrop-watch "),
         "{ev}"
     );
 }
@@ -325,21 +389,18 @@ fn a_1password_window_arms_its_hard_expiry_before_anything_starts() {
 #[test]
 fn a_window_whose_hard_expiry_cannot_be_armed_never_starts() {
     let f = Fixture::new();
-    let (out, ev) = f.run(
-        &["on", "10m"],
-        &[
-            ("IDENTITY", "source=1password\nexpiry_in=3600"),
-            ("ARM_RC", "1"),
-        ],
-    );
+    password_window(&f);
+    let (out, ev) = f.run(&["on", "10m"], &[("ARM_RC", "1")]);
+    assert!(text(&out.stderr).contains("expiry could not be armed"));
     assert_eq!(out.status.code(), Some(1));
-    assert!(ev.contains("identity stop-end"), "{ev}");
+    f.assert_closed();
     assert!(!ev.contains("pkexec"), "{ev}");
     assert!(!ev.contains("--user start"), "{ev}");
 }
 
 /// `resume` with the receiver up and the watcher running `watch ARGS`.
 fn resume(f: &Fixture, watch_args: &str, env: &[(&str, &str)]) -> (Output, String) {
+    f.window(SELF_SIGNED);
     let mut all = vec![
         ("ACTIVE", "active"),
         ("WATCHING", "active"),
@@ -375,14 +436,30 @@ fn a_window_the_sleep_ended_comes_back_radio_first() {
     );
     // The window keeps its watcher, its deadlines and its identity.
     assert!(!ev.contains(" stop "), "{ev}");
-    assert!(!ev.contains("identity stop-"), "{ev}");
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("run/omdrop/window")).unwrap(),
+        SELF_SIGNED
+    );
     assert!(!ev.contains("systemd-run"), "{ev}");
+}
+
+fn timer_deadline(seconds: i64) -> String {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the result pointer is valid for a timespec write.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) },
+        0
+    );
+    (now.tv_sec + seconds).to_string()
 }
 
 #[test]
 fn a_timed_window_comes_back_for_what_is_left_of_it() {
     let f = Fixture::new();
-    let (_, ev) = resume(&f, "--window 10m", &[("WINDOW_LEFT", "300")]);
+    let (_, ev) = resume(&f, "--window 10m", &[("WINDOW_END", &timer_deadline(300))]);
     let starts = radio_starts(&ev);
     assert!(!starts.is_empty(), "{ev}");
     for secs in &starts {
@@ -396,7 +473,7 @@ fn a_timed_window_with_nothing_left_is_turned_off_not_reopened() {
     let f = Fixture::new();
     let (_, ev) = resume(&f, "--window 10m", &[]);
     assert!(radio_starts(&ev).is_empty(), "{ev}");
-    assert!(ev.contains("identity stop-end"), "{ev}");
+    f.assert_closed();
     assert!(ev.contains("--user stop airdrop-receiver.service"), "{ev}");
 }
 
@@ -440,7 +517,7 @@ fn a_window_that_cannot_come_back_is_turned_off() {
     assert!(!ev.contains("restart"), "{ev}");
     assert!(ev.contains("--user stop airdrop-receiver.service"), "{ev}");
     assert!(ev.contains("stop omdrop-watch.service"), "{ev}");
-    assert!(ev.contains("identity stop-end"), "{ev}");
+    f.assert_closed();
 }
 
 #[test]
@@ -455,7 +532,7 @@ fn a_receiver_that_will_not_restart_ends_the_window() {
     );
     assert!(ev.contains("stop omdrop-watch.service"), "{ev}");
     assert!(last(&ev, " stop\n") > restart, "{ev}");
-    assert!(ev.contains("identity stop-end"), "{ev}");
+    f.assert_closed();
 }
 
 #[test]
@@ -506,7 +583,7 @@ fn a_window_opened_again_during_a_resume_gets_its_own_span() {
         resuming
             .env("ACTIVE", "active")
             .env("WATCH_FLAG", &flag)
-            .env("WINDOW_LEFT", "9")
+            .env("WINDOW_END", timer_deadline(9))
             .env("RADIO_RC", radio_rc)
             .env("RADIO_SLEEP", "2");
         let resuming = resuming.spawn().unwrap();
@@ -526,7 +603,7 @@ fn a_window_opened_again_during_a_resume_gets_its_own_span() {
             assert!(!ev.contains(" stop"), "{ev}");
         } else {
             assert_eq!(out.status.code(), Some(1), "{ev}");
-            assert!(ev.contains("identity stop-end"), "{ev}");
+            f.assert_closed();
         }
     }
 }
@@ -570,20 +647,27 @@ fn an_off_during_a_replacements_radio_wait_does_not_wait_for_it() {
 #[test]
 fn a_window_turned_off_while_starting_exits_quietly() {
     let f = Fixture::new();
-    // identity.py's `window` exits 3 when an `off` ran during the fetch.
-    let plugin = f.root.join("plugins/netmojo.omdrop/bin/identity.py");
-    let body = FAKE_IDENTITY.replace(
-        "print(os.environ.get(\"IDENTITY\", \"source=self-signed\"))",
-        "sys.exit(3)",
+    // `off` must be able to invalidate the start even while `op` is running.
+    let config = f.root.join("home/.config/omdrop");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("settings"),
+        "identity_source=1password\nidentity_op_vault=vault\nidentity_op_item=item\n",
+    )
+    .unwrap();
+    write_exec(
+        &f.root.join("bin/op"),
+        "#!/bin/sh\n[ \"$1\" = read ] || exit 2\n\"$CLI\" off --force >/dev/null\nexit 1\n",
     );
-    std::fs::write(plugin, body).unwrap();
-    let (out, ev) = f.run(&["on"], &[]);
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        "Omdrop was turned off while it was starting.\n"
+    let (out, ev) = f.run(&["on"], &[("CLI", f.omdrop.to_str().unwrap())]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).ends_with("Omdrop was turned off while it was starting.\n"));
+    assert!(radio_starts(&ev).is_empty(), "{ev}");
+    assert!(
+        !ev.contains("--user start airdrop-receiver.service"),
+        "{ev}"
     );
-    assert!(!ev.contains("pkexec"), "{ev}");
+    f.assert_closed();
 }
 
 #[test]
@@ -602,6 +686,7 @@ fn receiver_first_failure_stops_a_partially_started_radio() {
 #[test]
 fn off_refuses_while_a_send_is_running_and_force_overrides() {
     let f = Fixture::new();
+    f.window(SELF_SIGNED);
     let sends = f.root.join("run/omdrop/sends");
     std::fs::create_dir_all(&sends).unwrap();
     let mut live = Command::new("sleep").arg("30").spawn().unwrap();
@@ -626,14 +711,13 @@ fn off_refuses_while_a_send_is_running_and_force_overrides() {
         ev.contains("systemctl --user stop airdrop-receiver.service"),
         "{ev}"
     );
+    // New starts were already invalidated, but the receiver still had its
+    // original window while it shut down.
     assert!(
-        first(&ev, "identity stop-begin") < first(&ev, "--user stop airdrop-receiver.service"),
+        ev.contains("receiver-stop seq=1 source=self-signed"),
         "{ev}"
     );
-    assert!(
-        first(&ev, "--user stop airdrop-receiver.service") < first(&ev, "identity stop-end"),
-        "{ev}"
-    );
+    f.assert_closed();
     live.kill().unwrap();
     live.wait().unwrap();
 }
@@ -858,11 +942,7 @@ fn version_names_the_plugin_and_this_program() {
     assert!(out.stderr.is_empty());
 }
 
-/// The plugin's bin/omdrop asks core its version before handing a command to
-/// it, running it directly, where it finds no plugin. It reads the
-/// `omdrop-core <version>` line on stdout, so that line must not depend on
-/// finding one, and must carry the workspace version the plugin's CORE_MIN is
-/// compared against.
+/// A broken installation can still identify the installed executable.
 #[test]
 fn version_reports_this_program_without_a_plugin() {
     let tmp = tempfile::tempdir().unwrap();
@@ -872,6 +952,7 @@ fn version_reports_this_program_without_a_plugin() {
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("OMDROP_PACKAGE_ROOT", tmp.path().join("usr"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
@@ -990,7 +1071,6 @@ fn a_send_cancelled_while_its_stderr_is_held_elsewhere_still_ends() {
 /// With $LIST_HANG set, the table read logs `list-hang PID` and hangs.
 const PEERS_SENDER: &str = r#"#!/bin/sh
 case "$*" in
-  --help) echo '  [file ...] --url --names --stream'; exit 0 ;;
   *--names*)
     printf 'lookup %s\n' "$*" >> "$CAPTURE"
     echo 'e2:9d:03:6c:58:23   -47 dBm  [fe80::1%awdl0]:8770  Studio Mac'
@@ -1273,7 +1353,6 @@ fn a_named_send_while_a_lookup_runs_waits_for_it_then_runs_its_own() {
 /// that can be signalled but not read counts as alive.
 const FIRST_SENDER: &str = r#"#!/bin/sh
 case "$*" in
-  --help) echo '  [file ...] --url --names --stream'; exit 0 ;;
   *--names*)
     printf 'lookup %s\n' "$$" >> "$CAPTURE"
     sleep "${PENDING_SECS:-30}" &
@@ -1298,58 +1377,38 @@ echo '+0.41s FOUND x at y; asking'
 exit 0
 "#;
 
-/// A radio helper that is visible and probes as omdrop-awdl at `version`.
-fn awdl_helper(version: &str) -> String {
-    format!(
-        "#!/bin/sh\nif [ \"$1\" = probe ]; then echo '{{\"backend\":\"awdl\",\"version\":\"{version}\",\"contract\":\"0.7.0\"}}'; exit 0; fi\necho '{{\"visible\":true}}'\n"
-    )
+enum Sender {
+    Sibling,
+    Override,
 }
 
-/// `omdrop send NAME photo.jpg` against FIRST_SENDER, with `helper` as the radio helper:
-/// its output and the events.
-fn first_send(name: &str, helper: Option<String>, env: &[(&str, &str)]) -> (Output, String) {
-    first_send_as(false, name, helper, env)
-}
-
-/// As first_send; with `dispatcher`, through the plugin's own `bin/omdrop`, which must hand
-/// the command to this core (OMDROP_IMPLEMENTATION=rust refuses to fall back to the bash).
-fn first_send_as(
-    dispatcher: bool,
-    name: &str,
-    helper: Option<String>,
-    env: &[(&str, &str)],
-) -> (Output, String) {
+/// Only the `send-to-peer` installed beside the CLI guarantees one line per name.
+fn first_send(name: &str, sender: Sender, env: &[(&str, &str)]) -> (Output, String) {
     let f = Fixture::new();
-    let sender = f.root.join("first-sender");
-    write_exec(&sender, FIRST_SENDER);
-    if let Some(h) = helper {
-        write_exec(&f.helper, &h);
-    }
     let file = f.root.join("photo.jpg");
     std::fs::write(&file, "x").unwrap();
-    let base = [
-        ("OMDROP_SENDER", sender.to_str().unwrap()),
-        ("LINK_LOCAL", "1"),
-        ("ACTIVE", "active"),
-        ("VISIBLE", "1"),
-    ];
     let args = ["send", name, file.to_str().unwrap()];
-    let mut cmd = if dispatcher {
-        let hooks = f.root.join("hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        write_exec(&hooks.join("probe"), "#!/bin/sh\nexit 0\n");
-        let plugin_omdrop = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bin/omdrop");
-        let mut cmd = f.command_as(&plugin_omdrop, &args);
-        cmd.env("OMDROP_CORE", env!("CARGO_BIN_EXE_omdrop"))
-            .env("OMDROP_HOOKS", &hooks)
-            .env("OMDROP_IMPLEMENTATION", "rust");
-        cmd
-    } else {
-        f.command(&args)
+    let mut cmd = match sender {
+        Sender::Sibling => {
+            let exe = f.root.join("omdrop");
+            std::fs::copy(&f.omdrop, &exe).unwrap();
+            write_exec(&f.root.join("send-to-peer"), FIRST_SENDER);
+            let mut cmd = f.command_as(&exe, &args);
+            cmd.env_remove("OMDROP_SENDER");
+            cmd
+        }
+        Sender::Override => {
+            let sender = f.root.join("first-sender");
+            write_exec(&sender, FIRST_SENDER);
+            let mut cmd = f.command(&args);
+            cmd.env("OMDROP_SENDER", sender);
+            cmd
+        }
     };
-    for (k, v) in [&base[..], env].concat() {
-        cmd.env(k, v);
-    }
+    cmd.env("LINK_LOCAL", "1")
+        .env("ACTIVE", "active")
+        .env("VISIBLE", "1")
+        .envs(env.iter().copied());
     let child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1373,7 +1432,7 @@ fn assert_pending_stopped(ev: &str) {
 
 #[test]
 fn a_clean_sender_sends_to_the_first_exact_name_without_waiting_for_the_rest() {
-    let (out, ev) = first_send("Hume", Some(awdl_helper("0.10.8")), &[]);
+    let (out, ev) = first_send("Hume", Sender::Sibling, &[]);
     assert_eq!(out.status.code(), Some(0), "{}{ev}", text(&out.stderr));
     let sent: Vec<&str> = ev.lines().filter(|l| l.starts_with("sent ")).collect();
     assert_eq!(sent.len(), 1, "{ev}");
@@ -1388,12 +1447,8 @@ fn a_clean_sender_sends_to_the_first_exact_name_without_waiting_for_the_rest() {
 }
 
 #[test]
-fn a_sender_older_than_clean_names_still_finishes_the_whole_lookup() {
-    let (out, ev) = first_send(
-        "hume",
-        Some(awdl_helper("0.10.0")),
-        &[("PENDING_SECS", "2")],
-    );
+fn an_overridden_sender_still_finishes_the_whole_lookup() {
+    let (out, ev) = first_send("hume", Sender::Override, &[("PENDING_SECS", "2")]);
     assert_eq!(out.status.code(), Some(0), "{}{ev}", text(&out.stderr));
     assert!(first(&ev, "lookup-end") < first(&ev, "sent "), "{ev}");
     assert!(
@@ -1407,7 +1462,7 @@ fn a_partial_name_still_finishes_the_lookup_and_refuses_two_matches() {
     let late = "f2:f2:ee:c4:5a:f7   -60 dBm  [fe80::3%awdl0]:8770  Humvee";
     let (out, ev) = first_send(
         "hum",
-        Some(awdl_helper("0.10.8")),
+        Sender::Sibling,
         &[("PENDING_SECS", "1"), ("LATE_ROW", late)],
     );
     assert_ne!(out.status.code(), Some(0), "{ev}");
@@ -1422,11 +1477,14 @@ fn a_partial_name_still_finishes_the_lookup_and_refuses_two_matches() {
 
 #[test]
 fn a_forged_exact_row_from_an_untrusted_sender_is_not_sent_to() {
-    // No probe answers, so the rows are not known to be clean: a forged "hume" row ahead
-    // of the real one must not become the recipient.
+    // A forged row ahead of the real one must not become the recipient.
     let rows = "aa:aa:aa:aa:aa:aa   -20 dBm  [fe80::9%awdl0]:8770  hume\n\
                 22:8b:38:31:89:4e   -34 dBm  [fe80::2%awdl0]:8770  hume";
-    let (out, ev) = first_send("hume", None, &[("PENDING_SECS", "1"), ("FIRST_ROWS", rows)]);
+    let (out, ev) = first_send(
+        "hume",
+        Sender::Override,
+        &[("PENDING_SECS", "1"), ("FIRST_ROWS", rows)],
+    );
     assert_ne!(out.status.code(), Some(0), "{ev}");
     assert!(
         text(&out.stderr).contains("Several devices match \"hume\""),
@@ -1435,18 +1493,6 @@ fn a_forged_exact_row_from_an_untrusted_sender_is_not_sent_to() {
     );
     assert!(ev.contains("lookup-end"), "{ev}");
     assert!(!ev.contains("sent "), "{ev}");
-}
-
-#[test]
-fn the_plugin_dispatcher_hands_a_named_send_to_core_which_takes_the_first_exact_name() {
-    // Only core stops a lookup early: the bash would wait out the pending peer's 30 s.
-    let (out, ev) = first_send_as(true, "hume", Some(awdl_helper("0.10.8")), &[]);
-    assert_eq!(out.status.code(), Some(0), "{}{ev}", text(&out.stderr));
-    let sent: Vec<&str> = ev.lines().filter(|l| l.starts_with("sent ")).collect();
-    assert_eq!(sent.len(), 1, "{ev}");
-    assert!(sent[0].contains("22:8b:38:31:89:4e"), "{ev}");
-    assert!(!ev.contains("lookup-end"), "{ev}");
-    assert_pending_stopped(&ev);
 }
 
 #[test]
@@ -1658,8 +1704,7 @@ fn the_identity_step_leaves_the_root_helper_its_core_dumps() {
         .output()
         .unwrap();
     let expected = String::from_utf8_lossy(&expected.stdout).trim().to_string();
-    // The real identity code, not identity.py.
-    let (out, ev) = f.run(&["on", "once"], &[("OMDROP_IMPLEMENTATION", "")]);
+    let (out, ev) = f.run(&["on", "once"], &[]);
     assert!(
         out.status.success(),
         "{}{ev}",
@@ -1696,7 +1741,7 @@ fn a_start_cancelled_while_the_radio_comes_up_is_undone() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("Cancelled."));
     let stop = format!("pkexec {} stop", f.helper.display());
     assert!(first(&ev, " start 600") < first(&ev, &stop), "{ev}");
-    assert!(ev.contains("identity stop-end"), "{ev}");
+    f.assert_closed();
     assert_eq!(ev.matches("stop omdrop-window.timer").count(), 2, "{ev}");
     assert!(!ev.contains("on-active"), "{ev}");
 }
@@ -1737,7 +1782,7 @@ fn a_send_cancelled_while_it_turns_omdrop_on_undoes_that_start() {
         first(&ev, " start 600") < first(&ev, &stop),
         "the start was undone:\n{ev}"
     );
-    assert!(ev.contains("identity stop-end"), "{ev}");
+    f.assert_closed();
     assert!(!ev.contains("sender-helper"), "nothing was sent:\n{ev}");
 }
 
@@ -1779,15 +1824,14 @@ fn a_send_cancelled_after_the_radio_came_up_turns_off_what_its_start_left() {
         "the receiver was stopped:\n{ev}"
     );
     assert!(armed < first(&ev, &stop), "the radio was stopped:\n{ev}");
-    assert!(ev.contains("identity stop-end"), "{ev}");
+    f.assert_closed();
     assert!(!ev.contains("sender-helper"), "nothing was sent:\n{ev}");
 }
 
 #[test]
 fn a_repeated_on_cancelled_finishes_the_window_it_found_instead_of_undoing_it() {
     let f = Fixture::new();
-    std::fs::create_dir_all(f.root.join("run/omdrop")).unwrap();
-    std::fs::write(f.root.join("run/omdrop/window"), "source=self-signed\n").unwrap();
+    f.window(SELF_SIGNED);
     let child = spawn_with(
         &f,
         &["on", "10m"],
@@ -1805,10 +1849,11 @@ fn a_repeated_on_cancelled_finishes_the_window_it_found_instead_of_undoing_it() 
     let out = finish_within(child, std::time::Duration::from_secs(10));
     let ev = std::fs::read_to_string(&f.capture).unwrap();
     assert_eq!(out.status.code(), Some(130), "{ev}");
-    assert!(
-        !ev.contains("identity stop-begin"),
-        "the open window kept its identity:\n{ev}"
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("run/omdrop/window")).unwrap(),
+        SELF_SIGNED
     );
+    assert!(!f.root.join("run/omdrop/state").exists(), "{ev}");
     assert!(
         !ev.contains("--user stop airdrop-receiver.service"),
         "its receiver kept running:\n{ev}"
@@ -1861,13 +1906,13 @@ fn a_cancel_during_a_step_that_never_returns_still_undoes_at_once() {
         "--user stop airdrop-receiver.service",
         &stop,
         "stop omdrop-window.timer",
-        "identity stop-end",
     ] {
         assert!(
             armed < ev.rfind(undone).unwrap_or(0),
             "{undone:?} not after the arm:\n{ev}"
         );
     }
+    f.assert_closed();
 }
 
 #[test]
@@ -1881,14 +1926,14 @@ fn a_slow_radio_stop_during_the_undo_is_waited_for_to_the_end() {
     assert_eq!(out.status.code(), Some(130), "{ev}");
     let stop = format!("pkexec {} stop", f.helper.display());
     assert!(
-        first(&ev, &stop) < first(&ev, "identity stop-end"),
+        first(&ev, &stop) < first(&ev, "radio stopped with identity"),
         "identity cleanup ran after the slow stop:\n{ev}"
     );
+    f.assert_closed();
 }
 
 #[test]
-fn a_plugin_outside_the_default_directory_is_found_again_by_what_omdrop_starts() {
-    // The fixture's plugin is under the test root, not ~/.config/omarchy/plugins.
+fn an_automatic_start_finds_the_plugin_again_and_runs_the_native_command() {
     let f = Fixture::new();
     let file = f.root.join("photo.jpg");
     std::fs::write(&file, "x").unwrap();
@@ -1900,8 +1945,7 @@ fn a_plugin_outside_the_default_directory_is_found_again_by_what_omdrop_starts()
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(String::from_utf8_lossy(&out.stdout).contains("Turning it on"));
     assert!(!err.contains("cannot tell where it is installed"), "{err}");
-    // The automatic `on` got as far as the receiver, and its units re-run
-    // omdrop through the plugin's own command.
+    // No command lives in the plugin, even for the automatic `on`.
     assert!(ev.contains("--user start airdrop-receiver.service"), "{ev}");
     let watch = format!(
         "--unit=omdrop-watch {} watch --window 10m",
@@ -1911,40 +1955,30 @@ fn a_plugin_outside_the_default_directory_is_found_again_by_what_omdrop_starts()
 }
 
 #[test]
-fn core_run_directly_still_starts_everything_through_the_plugins_command() {
-    // Core's own omdrop, run by its path rather than through the plugin's
-    // bin/omdrop: the units still go through the plugin, the one entry point.
+fn invoking_a_development_symlink_finds_its_assets_but_reenters_the_binary() {
     let f = Fixture::new();
-    let plugins = f.root.join("home/.config/omarchy/plugins");
-    std::fs::create_dir_all(&plugins).unwrap();
-    std::os::unix::fs::symlink(
-        f.root.join("plugins/netmojo.omdrop"),
-        plugins.join("netmojo.omdrop"),
-    )
-    .unwrap();
-    let file = f.root.join("photo.jpg");
-    std::fs::write(&file, "x").unwrap();
-    let sender = f.root.join("sender");
-    let out = f
-        .command_as(
-            Path::new(env!("CARGO_BIN_EXE_omdrop")),
-            &["send", "Studio Mac", file.to_str().unwrap()],
-        )
-        .env("OMDROP_SENDER", &sender)
-        .output()
-        .unwrap();
+    let checkout = f.root.join("checkout");
+    std::fs::rename(f.root.join(PLUGIN), &checkout).unwrap();
+    let bin = checkout.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let link = bin.join("dev-omdrop");
+    std::os::unix::fs::symlink(&f.omdrop, &link).unwrap();
+    let out = f.command_as(&link, &["on", "once"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let unit = std::fs::read_to_string(f.root.join(UNIT)).unwrap();
+    assert!(
+        unit.contains(&format!("WorkingDirectory={}", checkout.display())),
+        "{unit}"
+    );
     let ev = std::fs::read_to_string(&f.capture).unwrap();
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("Turning it on"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        ev.contains(&format!(
+            "--unit=omdrop-watch {} watch --once",
+            f.omdrop.display()
+        )),
+        "{ev}"
     );
-    let watch = format!(
-        "--unit=omdrop-watch {} watch --window 10m",
-        plugins.join("netmojo.omdrop/bin/omdrop").display()
-    );
-    assert!(ev.contains(&watch), "{ev}");
-    assert!(!ev.contains(env!("CARGO_BIN_EXE_omdrop")), "{ev}");
+    assert!(!ev.contains(link.to_str().unwrap()), "{ev}");
 }
 
 /// `handle` with a uwsm-app that keeps what it was given on stdin, the way
@@ -2054,8 +2088,7 @@ fn a_heic_decode_that_hangs_is_cut_off_and_the_path_is_copied() {
 
 // ------------------------------------------------------- the toast (#57)
 //
-// The plugin's tests/test_notification.py and test_once_shutdown.py: an
-// iPhone sends photos as HEIC, which the notification daemon cannot decode,
+// An iPhone sends photos as HEIC, which the notification daemon cannot decode,
 // so the toast gets a small JPEG preview, kept in the runtime dir and pruned.
 // A click opens the file with its app, and shows it in the file manager only
 // when no app is registered for its type -- otherwise xdg-open picks the
@@ -2320,7 +2353,7 @@ fn arrivals_decode_one_at_a_time() {
     // Arrivals are handled in parallel, each in its own unit, and a sender
     // in Everyone mode chooses how many arrive and how large each decodes.
     // Decodes (the clipboard's, the preview's and its shrink) queue on one
-    // lock, the bash `omdrop`'s too.
+    // lock shared by every handler.
     use std::os::unix::fs::PermissionsExt;
     let f = preview_fixture();
     write_exec(&f.root.join("bin/heif-convert"), LOGGED_HEIF_CONVERT);
@@ -2540,17 +2573,11 @@ fn without_systemd_run_the_close_waits_for_the_notification() {
 
 // ------------------------------------------------------------ radio backends
 //
-// The plugin's tests/test_radio_backend.py: a helper may answer `probe
-// --json` (docs/radio-backend.md); when it does, the hardware and install
-// checks are the backend's, so a machine without Apple's Broadcom Wi-Fi is
-// not refused out of hand. A helper that does not answer gets the Broadcom
-// checks exactly as before.
+// A named backend supplies the hardware check. Without one, doctor
+// distinguishes an unsupported machine from a missing Apple Silicon driver.
 
 const BROADCOM_SAYS: &str = "no Apple Broadcom Wi-Fi";
 
-/// The plugin tests' `helper()`: an omdrop-discoverable that answers probe
-/// with PROBE, or, given `None`, behaves like omdrop-awdl's: usage and exit
-/// 2 for a subcommand it does not know.
 fn backend_helper(probe: Option<serde_json::Value>) -> String {
     match probe {
         None => "#!/bin/sh\necho \"usage: omdrop-discoverable start|stop|status\" >&2\nexit 2\n"
@@ -2565,7 +2592,7 @@ const HUNG: &str = "#!/bin/sh\n[ \"$1\" = probe ] || exit 2\nsleep 30\necho \"{}
 
 fn owl(missing: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
-        "backend": "owl", "version": "0.1.0", "hardware": true, "contract": "0.7.0",
+        "backend": "owl", "version": "0.1.0", "hardware": true, "hooks": 1,
         "missing": missing,
     })
 }
@@ -2621,16 +2648,6 @@ impl Radio {
         self.env.push((k.to_string(), v.to_string()));
     }
 
-    /// A libarchive without the API the receiver calls, ahead of the real
-    /// one, is what "not installed" looks like to the Python receiver's check.
-    fn without_receiver_library(&mut self) {
-        let fake = self.f.root.join("py/libarchive");
-        std::fs::create_dir_all(&fake).unwrap();
-        std::fs::write(fake.join("__init__.py"), "").unwrap();
-        let py = self.f.root.join("py").display().to_string();
-        self.set("PYTHONPATH", &py);
-    }
-
     fn run(&self, args: &[&str]) -> Output {
         let env: Vec<(&str, &str)> = self
             .env
@@ -2660,17 +2677,6 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// What the Python receiver's library check sees on this machine.
-fn receiver_libs_here() -> bool {
-    Command::new("/usr/bin/python3")
-        .args([
-            "-c",
-            "from libarchive import stream_reader; import ctypes; ctypes.CDLL(\"libkeyutils.so.1\")",
-        ])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 #[test]
 fn a_probing_backend_owns_the_hardware_check() {
     let r = Radio::new();
@@ -2686,156 +2692,40 @@ fn a_probing_backend_owns_the_hardware_check() {
 }
 
 #[test]
-fn a_ready_backend_leaves_only_the_plugins_own_findings() {
+fn a_ready_backend_needs_only_version_one_hooks() {
     let r = Radio::new();
-    r.helper(&backend_helper(Some(owl(serde_json::json!([])))));
-    let doctor = r.doctor();
-    let ids: Vec<&str> = doctor["missing"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["id"].as_str().unwrap())
-        .collect();
-    assert!(ids.iter().all(|i| *i == "library"), "{doctor}");
-    if receiver_libs_here() {
+    for backend in ["owl", "kait2en"] {
+        let mut probe = owl(serde_json::json!([]));
+        probe["backend"] = backend.into();
+        r.helper(&backend_helper(Some(probe)));
         assert_eq!(
-            doctor,
-            serde_json::json!({"ready": true, "missing": [], "offers": []})
+            r.doctor(),
+            serde_json::json!({"ready": true, "missing": []}),
+            "{backend}"
         );
         let out = r.run(&["doctor"]);
         assert!(
             text(&out.stdout).starts_with("Ready to receive.\n"),
-            "{}",
-            text(&out.stdout)
+            "{out:?}"
         );
     }
-}
-
-/// The plugin carries omdrop-core 0.2.0-1; pacman reports `installed`.
-fn with_core(r: &Radio, installed: &str) {
-    let core = r.f.root.join("plugins/netmojo.omdrop/core");
-    std::fs::create_dir_all(&core).unwrap();
-    std::fs::write(
-        core.join("PKGBUILD"),
-        "pkgname=omdrop-core\npkgver=0.2.0\npkgrel=1\n",
-    )
-    .unwrap();
-    write_exec(
-        &r.f.root.join("bin/pacman"),
-        &format!(
-            "#!/bin/sh\n[ \"$1 $2\" = '-Q omdrop-core' ] || exit 1\necho 'omdrop-core {installed}'\n"
-        ),
-    );
-}
-
-fn awdl() -> serde_json::Value {
-    serde_json::json!({
-        "backend": "awdl", "version": "0.10.0", "hardware": true, "contract": "0.7.0",
-        "missing": [],
-    })
-}
-
-#[test]
-fn an_installed_core_older_than_the_plugins_is_offered_an_update() {
-    let mut owl_hooks = owl(serde_json::json!([]));
-    owl_hooks["hooks"] = serde_json::json!(1);
-    let kait2en = serde_json::json!({
-        "backend": "kait2en", "version": "0.1.0", "hooks": 1, "hardware": true, "missing": [],
-    });
-    for backend in [awdl(), owl_hooks, kait2en] {
-        let r = Radio::new();
-        r.helper(&backend_helper(Some(backend.clone())));
-        with_core(&r, "0.1.0-1");
-        let doctor = r.doctor();
-        let offers = doctor["offers"].as_array().unwrap();
-        assert_eq!(offers.len(), 1, "{backend} {doctor}");
-        assert_eq!(offers[0]["id"], "core");
-        let say = offers[0]["say"].as_str().unwrap();
-        assert!(
-            say.contains("0.1.0-1")
-                && say.contains("0.2.0-1")
-                && say.contains("omdrop install-core"),
-            "{say}"
-        );
-        assert!(!r.ids().contains(&"core".to_string()), "{doctor}");
-        let out = text(&r.run(&["doctor"]).stdout);
-        assert!(out.contains("\nTo do:\n  - omdrop-core 0.1.0-1"), "{out}");
-    }
-}
-
-#[test]
-fn a_current_core_or_hardware_the_backend_cannot_drive_is_offered_nothing() {
-    let mut awdl_no_hardware = awdl();
-    awdl_no_hardware["hardware"] = serde_json::json!(false);
-    let mut owl_no_hardware = owl(serde_json::json!([]));
-    owl_no_hardware["hardware"] = serde_json::json!(false);
-    let mut other = awdl();
-    other["backend"] = serde_json::json!("bcm4360");
-    for (backend, installed) in [
-        (awdl(), "0.2.0-1"),
-        (owl(serde_json::json!([])), "0.2.0-1"),
-        (awdl_no_hardware, "0.1.0-1"),
-        (owl_no_hardware, "0.1.0-1"),
-        (other, "0.1.0-1"),
-    ] {
-        let r = Radio::new();
-        r.helper(&backend_helper(Some(backend.clone())));
-        with_core(&r, installed);
-        assert_eq!(
-            r.doctor()["offers"],
-            serde_json::json!([]),
-            "{backend} {installed}"
-        );
-    }
-}
-
-/// One installer: core hands `install-core` to the plugin's own bin/omdrop,
-/// run as the Python version so it does not hand straight back.
-#[test]
-fn install_core_runs_the_plugins_installer() {
-    let tmp = tempfile::tempdir().unwrap();
-    let plugin = tmp.path().join("config/omarchy/plugins/netmojo.omdrop");
-    std::fs::create_dir_all(plugin.join("bin")).unwrap();
-    std::fs::write(plugin.join("manifest.json"), r#"{"version": "9.9.9"}"#).unwrap();
-    let record = tmp.path().join("ran");
-    write_exec(
-        &plugin.join("bin/omdrop"),
-        &format!(
-            "#!/bin/sh\necho \"$* $OMDROP_IMPLEMENTATION\" > '{}'\nexit 7\n",
-            record.display()
-        ),
-    );
-    let out = Command::new(env!("CARGO_BIN_EXE_omdrop"))
-        .arg("install-core")
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("HOME", tmp.path())
-        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
-    assert_eq!(
-        std::fs::read_to_string(&record).unwrap(),
-        "install-core python\n"
-    );
 }
 
 #[test]
 fn hardware_the_backend_cannot_drive_is_reported_alone() {
-    let mut r = Radio::new();
+    let r = Radio::new();
     r.helper(&backend_helper(Some(serde_json::json!({
-        "backend": "owl", "version": "0.1.0", "hardware": false,
+        "backend": "owl", "version": "0.1.0", "hardware": false, "hooks": 1,
         "missing": [{"id": "hardware", "say": "No supported Wi-Fi card."},
                     {"id": "radio", "say": "never shown"}]
     }))));
-    r.without_receiver_library();
     assert_eq!(
         r.doctor()["missing"],
         serde_json::json!([{"id": "hardware", "say": "No supported Wi-Fi card."}])
     );
     // One that names no hardware item gets the plugin's sentence for it.
     r.helper(&backend_helper(Some(
-        serde_json::json!({"backend": "owl", "hardware": false}),
+        serde_json::json!({"backend": "owl", "hardware": false, "hooks": 1}),
     )));
     assert_eq!(
         r.doctor()["missing"],
@@ -2855,12 +2745,7 @@ fn a_helper_without_probe_gets_the_broadcom_checks() {
     );
     // On a Mac the hardware item goes and the driver's own checks remain.
     on_a_mac(&r);
-    let ids = r.ids();
-    assert!(
-        ids.iter()
-            .all(|i| ["library", "radio", "service"].contains(&i.as_str())),
-        "{ids:?}"
-    );
+    assert_eq!(r.ids(), ["driver"]);
 }
 
 #[test]
@@ -2887,46 +2772,50 @@ fn an_answer_without_a_backend_name_is_not_a_probe() {
 }
 
 #[test]
-fn a_backend_below_the_minimum_contract_is_a_blocker_that_names_it() {
+fn an_incompatible_backend_is_reported_without_offering_a_broadcom_install() {
     let r = Radio::new();
-    for contract in [Some("0.1.0"), None] {
+    let message = "The installed radio backend (owl) does not provide version 1 radio hooks. Update its package.";
+    for hooks in [
+        None,
+        Some(serde_json::json!(2)),
+        Some(serde_json::json!("1")),
+    ] {
         let mut probe = owl(serde_json::json!([]));
-        match contract {
-            Some(c) => probe["contract"] = c.into(),
-            None => {
-                probe.as_object_mut().unwrap().remove("contract");
-            }
+        if let Some(value) = hooks {
+            probe["hooks"] = value;
+        } else {
+            probe.as_object_mut().unwrap().remove("hooks");
         }
         r.helper(&backend_helper(Some(probe)));
-        let first = r.doctor()["missing"][0].clone();
-        assert_eq!(first["id"], "backend", "{contract:?}");
         assert_eq!(
-            first["say"],
-            format!(
-                "The installed radio backend (owl) follows helper contract {}, older than the 0.7.0 this version of Omdrop needs. Update its package.",
-                contract.unwrap_or("none")
-            )
+            r.doctor()["missing"],
+            serde_json::json!([{"id": "backend", "say": message}])
         );
+        let out = r.run(&["install-driver"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(text(&out.stderr).trim(), message);
+        assert!(out.stdout.is_empty(), "{out:?}");
     }
 }
 
 #[test]
 fn a_backend_cannot_claim_the_ids_the_panel_acts_on() {
     let r = Radio::new();
-    let mut probe = owl(serde_json::json!([
+    let probe = owl(serde_json::json!([
         {"id": "driver", "say": "The OWL daemon\n  is missing."},
+        {"id": "library", "say": "A backend dependency is missing."},
         {"id": "radio", "say": "Wi-Fi is not connected."},
         {"id": "", "say": "no id"},
         {"id": "x"},
         "not an item"
     ]));
-    probe["contract"] = "0.8.1".into();
     r.helper(&backend_helper(Some(probe)));
     let doctor = r.doctor();
-    let ids = r.ids();
-    assert_eq!(ids[..2], ["backend-driver", "radio"], "{doctor}");
-    assert!(!ids.contains(&"driver".to_string()), "{ids:?}");
-    assert!(ids[2..].iter().all(|i| i == "library"), "{ids:?}");
+    assert_eq!(
+        r.ids(),
+        ["backend-driver", "backend-library", "radio"],
+        "{doctor}"
+    );
     assert_eq!(doctor["missing"][0]["say"], "The OWL daemon is missing.");
 }
 
@@ -2938,6 +2827,7 @@ fn a_probe_that_hangs_is_the_backends_problem_not_a_missing_mac() {
     let start = std::time::Instant::now();
     let missing = r.doctor()["missing"].clone();
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(missing.as_array().unwrap().len(), 1, "{missing}");
     assert_eq!(missing[0]["id"], "backend");
     let say = missing[0]["say"].as_str().unwrap();
     assert!(
@@ -2951,67 +2841,15 @@ fn a_probe_that_hangs_is_the_backends_problem_not_a_missing_mac() {
 }
 
 #[test]
-fn a_probe_that_hangs_offers_no_install_button() {
-    // install-driver refuses for a backend that does not answer, so the
-    // library item, which brings up the panel's button, stays out.
-    let mut r = Radio::new();
-    r.helper("#!/bin/sh\n[ \"$1\" = probe ] || exit 2\nsleep 30\n");
-    r.set("OMDROP_PROBE_TIMEOUT", "1");
-    r.without_receiver_library();
-    assert_eq!(r.ids(), ["backend"]);
-}
-
-#[test]
-fn install_with_a_probing_backend_never_builds_the_broadcom_driver() {
-    let mut r = Radio::new();
-    r.helper(&backend_helper(Some(owl(serde_json::json!([])))));
-    r.without_receiver_library();
-    let out = r.run(&["install-driver"]);
-    let stdout = text(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{}", text(&out.stderr));
-    assert!(
-        stdout.starts_with("Opening a terminal to install what the receiver needs.\n"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("pacman -S --needed --asdeps python-libarchive-c keyutils"),
-        "{stdout}"
-    );
-    for broadcom in ["brcmfmac-awdl-dkms", "makepkg", "omdrop-awdl"] {
-        assert!(!stdout.contains(broadcom), "{broadcom}: {stdout}");
-    }
-}
-
-#[test]
-fn install_with_a_probing_backend_and_nothing_missing_does_nothing() {
+fn install_with_a_ready_backend_leaves_the_radio_package_alone() {
     let r = Radio::new();
     r.helper(&backend_helper(Some(owl(serde_json::json!([])))));
     let out = r.run(&["install-driver"]);
-    if !receiver_libs_here() {
-        eprintln!("this machine lacks the receiver's packages; covered above");
-        return;
-    }
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        "The receiver's packages are installed and the radio comes from owl 0.1.0. Nothing to do.\n"
+        "The radio comes from owl 0.1.0. Nothing to do.\n"
     );
-}
-
-#[test]
-fn install_for_a_backend_below_the_contract_still_installs_the_receiver() {
-    let mut r = Radio::new();
-    let mut probe = owl(serde_json::json!([]));
-    probe["contract"] = "0.6.0".into();
-    r.helper(&backend_helper(Some(probe)));
-    r.without_receiver_library();
-    let out = r.run(&["install-driver"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(
-        text(&out.stderr),
-        "The installed radio backend (owl) follows helper contract 0.6.0, older than the 0.7.0 this version of Omdrop needs. Update its package.\n"
-    );
-    assert!(text(&out.stdout).contains("--asdeps python-libarchive-c keyutils"));
 }
 
 #[test]
@@ -3096,7 +2934,7 @@ fn with_driver(r: &Radio, installed: Option<&str>) {
 
 fn awdl_hooks(missing: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
-        "backend": "awdl", "version": "0.10.0", "contract": "0.10.0", "hooks": 1,
+        "backend": "awdl", "version": "0.10.0", "hooks": 1,
         "hardware": true, "missing": missing,
     })
 }
@@ -3176,41 +3014,22 @@ fn awdl_on_a_native_kernel_calls_the_update_helpers_not_a_driver() {
     }
 }
 
-#[test]
-fn awdl_with_a_current_driver_has_nothing_to_install() {
-    let mut r = Radio::new();
-    r.helper(&backend_helper(Some(awdl_hooks(serde_json::json!([])))));
-    with_driver(&r, Some("0.11.0-1"));
-    assert!(!r.ids().contains(&"driver".to_string()), "{}", r.doctor());
+fn assert_driver_current(r: &Radio) {
     let out = r.run(&["install-driver"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    if receiver_libs_here() {
-        assert_eq!(
-            text(&out.stdout),
-            "The driver and the Python library the receiver needs are both installed and current. Nothing to do.\n"
-        );
-    }
-    // Missing receiver packages are installed without rebuilding the driver,
-    // and the wording says so on a DKMS or a native kernel alike.
-    r.without_receiver_library();
-    for module in [None, Some("kernel")] {
-        let mut hooks = awdl_hooks(serde_json::json!([]));
-        if let Some(m) = module {
-            hooks["module"] = m.into();
-        }
-        r.helper(&backend_helper(Some(hooks)));
-        let out = r.run(&["install-driver"]);
-        let stdout = text(&out.stdout);
-        assert_eq!(out.status.code(), Some(0), "{stdout}{}", text(&out.stderr));
-        assert!(
-            stdout.starts_with("Opening a terminal to install what the receiver needs.\n")
-                && stdout.contains("pacman -S --needed --asdeps python-libarchive-c keyutils"),
-            "{module:?}: {stdout}"
-        );
-        for driver in ["brcmfmac-awdl-dkms", "makepkg", "omdrop-awdl", "patched"] {
-            assert!(!stdout.contains(driver), "{module:?} {driver}: {stdout}");
-        }
-    }
+    assert_eq!(
+        text(&out.stdout),
+        "The driver is installed and current. Nothing to do.\n"
+    );
+}
+
+#[test]
+fn awdl_with_a_current_driver_has_nothing_to_install() {
+    let r = Radio::new();
+    r.helper(&backend_helper(Some(awdl_hooks(serde_json::json!([])))));
+    with_driver(&r, Some("0.11.0-1"));
+    assert_eq!(r.doctor()["ready"], true);
+    assert_driver_current(&r);
 }
 
 /// pacman with brcmfmac-awdl-dkms 0.9.0-1 installed and its sync databases
@@ -3257,7 +3076,7 @@ fn a_repository_driver_older_than_the_pin_is_not_installed() {
 
 #[test]
 fn awdl_on_hardware_it_cannot_drive_is_refused_alone() {
-    let mut r = Radio::new();
+    let r = Radio::new();
     let mut probe = awdl_hooks(serde_json::json!([
         {"id": "hardware", "say": "This computer has no Apple Broadcom Wi-Fi."},
         {"id": "radio", "say": AWDL_RADIO}
@@ -3265,7 +3084,6 @@ fn awdl_on_hardware_it_cannot_drive_is_refused_alone() {
     probe["hardware"] = false.into();
     r.helper(&backend_helper(Some(probe)));
     with_driver(&r, Some("0.9.0-1"));
-    r.without_receiver_library();
     assert_eq!(
         r.doctor()["missing"],
         serde_json::json!([{"id": "hardware", "say": "This computer has no Apple Broadcom Wi-Fi."}])
@@ -3321,13 +3139,11 @@ fn assert_installs_only_the_firewall_rule(r: &Radio) {
         assert!(!stdout.contains(driver), "{driver}: {stdout}");
     }
     assert!(!stdout.contains("Nothing to do"), "{stdout}");
-    if receiver_libs_here() {
-        assert!(
-            stdout.starts_with("Opening a terminal to add the firewall rule the receiver needs.\n"),
-            "{stdout}"
-        );
-        assert!(!stdout.contains("pacman"), "{stdout}");
-    }
+    assert!(
+        stdout.starts_with("Opening a terminal to add the firewall rule the receiver needs.\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("pacman"), "{stdout}");
 }
 
 #[test]
@@ -3340,35 +3156,28 @@ fn a_current_awdl_driver_still_gets_the_firewall_rule_while_ufw_is_active() {
 }
 
 #[test]
-fn a_current_driver_without_a_probe_still_gets_the_firewall_rule_while_ufw_is_active() {
+fn a_current_package_without_a_probe_still_needs_its_driver_repaired() {
     let r = Radio::new();
     r.helper(&backend_helper(None));
     on_a_mac(&r);
     with_driver(&r, Some("0.11.0-1"));
-    with_ufw_active(&r);
-    assert_installs_only_the_firewall_rule(&r);
+    assert_eq!(r.ids(), ["driver"]);
+    let out = r.run(&["install-driver"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("omdrop-awdl.git") && stdout.contains("&& makepkg"),
+        "{stdout}"
+    );
 }
 
 #[test]
 fn a_current_driver_with_ufw_inactive_has_nothing_to_do() {
-    if !receiver_libs_here() {
-        eprintln!("this machine lacks the receiver's packages; nothing would be current");
-        return;
-    }
-    for probe in [None, Some(awdl_hooks(serde_json::json!([])))] {
-        let r = Radio::new();
-        r.helper(&backend_helper(probe.clone()));
-        on_a_mac(&r);
-        with_driver(&r, Some("0.11.0-1"));
-        write_exec(&r.f.root.join("bin/ufw"), "#!/bin/sh\nexit 0\n");
-        let out = r.run(&["install-driver"]);
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-        assert_eq!(
-            text(&out.stdout),
-            "The driver and the Python library the receiver needs are both installed and current. Nothing to do.\n",
-            "{probe:?}"
-        );
-    }
+    let r = Radio::new();
+    r.helper(&backend_helper(Some(awdl_hooks(serde_json::json!([])))));
+    with_driver(&r, Some("0.11.0-1"));
+    write_exec(&r.f.root.join("bin/ufw"), "#!/bin/sh\nexit 0\n");
+    assert_driver_current(&r);
 }
 
 /// The receiver's rule as `ufw` writes it into user6.rules, comment and all.
@@ -3505,113 +3314,73 @@ fn install_adds_the_rule_unless_it_is_known_to_be_there() {
 
 #[test]
 fn a_current_driver_with_the_rule_in_place_has_nothing_to_do() {
-    if !receiver_libs_here() {
-        eprintln!("this machine lacks the receiver's packages; nothing would be current");
-        return;
-    }
-    for probe in [None, Some(awdl_hooks(serde_json::json!([])))] {
-        let r = Radio::new();
-        r.helper(&backend_helper(probe.clone()));
-        on_a_mac(&r);
-        with_driver(&r, Some("0.11.0-1"));
-        with_ufw_active(&r);
-        ufw_rules(&r, &[SSH_TUPLE, RECEIVER_TUPLE]);
-        let out = r.run(&["install-driver"]);
-        assert_eq!(
-            text(&out.stdout),
-            "The driver and the Python library the receiver needs are both installed and current. Nothing to do.\n",
-            "{probe:?}"
-        );
-    }
-}
-
-/// The identity commands log what reached them.
-fn logging_identity(f: &Fixture) {
-    std::fs::write(
-        f.root.join("plugins/netmojo.omdrop/bin/identity.py"),
-        "import os, sys\nwith open(os.environ['CAPTURE'], 'a') as f:\n    f.write('identity.py ' + ' '.join(sys.argv[1:]) + '\\n')\n",
-    )
-    .unwrap();
-}
-
-#[test]
-fn the_1password_identity_follows_the_backends_contract_not_the_driver_package() {
     let r = Radio::new();
-    logging_identity(&r.f);
-    // No brcmfmac-awdl-dkms is installed (pacman answers nothing).
-    r.helper(&backend_helper(Some(owl(serde_json::json!([])))));
-    let out = r.run(&["identity", "1password", "import"]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    let events = std::fs::read_to_string(&r.f.capture).unwrap();
-    assert!(events.contains("identity.py import\n"), "{events}");
-    // omdrop-awdl's hooks state their package version as the contract.
     r.helper(&backend_helper(Some(awdl_hooks(serde_json::json!([])))));
-    let out = r.run(&["identity", "1password", "import"]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-
-    let mut probe = owl(serde_json::json!([]));
-    probe["contract"] = "0.6.9".into();
-    r.helper(&backend_helper(Some(probe)));
-    let out = r.run(&["identity", "1password", "use", "item"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        text(&out.stderr),
-        "Keeping the identity in 1Password needs a radio backend that follows contract 0.7.0 or newer (owl follows 0.6.9).\n"
-    );
-    let events = std::fs::read_to_string(&r.f.capture).unwrap();
-    assert!(!events.contains("identity.py use"), "{events}");
+    with_driver(&r, Some("0.11.0-1"));
+    with_ufw_active(&r);
+    ufw_rules(&r, &[SSH_TUPLE, RECEIVER_TUPLE]);
+    assert_driver_current(&r);
 }
 
 #[test]
-fn without_a_probe_the_1password_identity_still_needs_the_driver_package() {
-    let r = Radio::new();
-    logging_identity(&r.f);
-    r.helper(&backend_helper(None));
-    let out = r.run(&["identity", "1password", "import"]);
+fn identity_import_reports_missing_files_without_a_radio() {
+    let f = Fixture::new();
+    std::fs::remove_file(&f.helper).unwrap();
+    let (out, _) = f.run(&["identity", "1password", "import"], &[]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         text(&out.stderr),
-        "Keeping the identity in 1Password needs driver 0.7.0 or newer (installed: none). Update it with: omdrop install-driver\n"
+        format!(
+            "Nothing to import: certificate.pem, key.pem, validation_record.cms missing from {}\n",
+            f.root.join("home/.omdrop/keys").display()
+        )
     );
 }
 
 #[test]
-fn the_1password_identity_waits_for_a_backend_that_answers() {
-    let mut r = Radio::new();
-    r.helper(HUNG);
-    r.set("OMDROP_PROBE_TIMEOUT", "1");
-    let out = r.run(&["identity", "1password", "import"]);
+fn a_dismissed_1password_request_keeps_the_previous_identity() {
+    let f = Fixture::new();
+    std::fs::remove_file(&f.helper).unwrap();
+    write_exec(
+        &f.root.join("bin/op"),
+        "#!/bin/sh\nprintf 'op %s\\n' \"$*\" >> \"$CAPTURE\"\necho 'prompt dismissed' >&2\nexit 1\n",
+    );
+    let (out, ev) = f.run(
+        &[
+            "identity",
+            "1password",
+            "use",
+            "item",
+            "--vault",
+            "personal",
+        ],
+        &[],
+    );
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        text(&out.stderr).contains("did not answer"),
-        "{}",
-        text(&out.stderr)
+        ev.contains("op item get item --vault personal --format json"),
+        "{ev}"
     );
+    assert!(
+        text(&out.stderr).contains("1Password prompt dismissed"),
+        "{out:?}"
+    );
+    let (out, _) = f.run(&["identity", "status", "--json"], &[]);
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["mode"], "disk");
+    assert_eq!(status["onepassword_configured"], false);
 }
 
 #[test]
-fn a_missing_sender_names_the_backend_not_install_driver() {
-    let r = Radio::new();
-    let mut probe = owl(serde_json::json!([]));
-    probe["contract"] = "0.8.1".into();
-    r.helper(&backend_helper(Some(probe)));
-    let photo = r.f.root.join("photo.jpg");
-    std::fs::write(&photo, "x").unwrap();
-    let out = r.run(&["send", photo.to_str().unwrap()]);
-    assert_ne!(out.status.code(), Some(0));
-    assert_eq!(
-        text(&out.stderr),
-        "The program that sends files is not installed. It comes with the radio backend. Update the package that provides it (owl): omdrop install-driver leaves it alone.\n"
-    );
-
-    // omdrop-awdl, with or without its hooks, is what install-driver updates.
-    for helper in [None, Some(awdl_hooks(serde_json::json!([])))] {
-        r.helper(&backend_helper(helper.clone()));
-        let out = r.run(&["send", photo.to_str().unwrap()]);
+fn a_missing_sender_needs_the_omdrop_package_not_a_driver_update() {
+    let f = Fixture::new();
+    let photo = arrival(&f, "photo.jpg");
+    for args in [&["peers"][..], &["send", photo.to_str().unwrap()]] {
+        let (out, _) = f.run(args, &[]);
+        assert_eq!(out.status.code(), Some(1));
         assert_eq!(
             text(&out.stderr),
-            "The program that sends files is not installed. It comes with the Wi-Fi driver package. Update it with: omdrop install-driver\n",
-            "{helper:?}"
+            "The program that sends files is missing. Reinstall the omdrop package.\n"
         );
     }
 }
@@ -3628,29 +3397,40 @@ fn packaged(f: &Fixture) -> (PathBuf, PathBuf) {
             &format!("#!/bin/sh\n{log}\nexit \"${{ENABLE_RC:-0}}\"\n"),
         );
     }
-    let plugin = std::fs::canonicalize(f.root.join("plugins/netmojo.omdrop")).unwrap();
-    let target = f.root.join("home/.config/omarchy/plugins/netmojo.omdrop");
+    let target = f.root.join(PLUGIN);
+    let plugin = f.root.join("usr/share/omdrop");
+    std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    std::fs::rename(&target, &plugin).unwrap();
     (plugin, target)
-}
-
-fn root_env(f: &Fixture) -> String {
-    f.root.display().to_string()
 }
 
 #[test]
 fn setup_links_a_packaged_plugin_into_the_shells_plugins_once() {
     let f = Fixture::new();
     let (plugin, target) = packaged(&f);
-    let root = root_env(&f);
-    let (out, ev) = f.run(&["setup"], &[("OMDROP_PACKAGE_ROOT", &root)]);
+    let (out, ev) = f.run(&["setup"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(std::fs::read_link(&target).unwrap(), plugin);
+    assert!(!f.root.join("home/.local/bin/omdrop").is_symlink());
+    let unit = std::fs::read_to_string(f.root.join(UNIT)).unwrap();
+    let receiver = f.omdrop.with_file_name("omdrop-receiver");
+    assert!(
+        unit.contains(&format!("WorkingDirectory={}", plugin.display())),
+        "{unit}"
+    );
+    assert!(
+        unit.contains(&format!(
+            "ExecStart={} --iface awdl0 --port 8771",
+            receiver.display()
+        )),
+        "{unit}"
+    );
     assert!(text(&out.stdout).contains("Added Omdrop to the shell's plugins"));
     assert!(ev.contains("omarchy-shell shell rescanPlugins"), "{ev}");
     assert!(ev.contains("omarchy-plugin-enable netmojo.omdrop"), "{ev}");
 
     // Already linked: nothing to do, and the widget is not added twice.
-    let (out, ev) = f.run(&["setup"], &[("OMDROP_PACKAGE_ROOT", &root)]);
+    let (out, ev) = f.run(&["setup"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(ev.matches("omarchy-plugin-enable").count(), 1, "{ev}");
 }
@@ -3658,10 +3438,21 @@ fn setup_links_a_packaged_plugin_into_the_shells_plugins_once() {
 #[test]
 fn setup_from_a_checkout_links_nothing() {
     let f = Fixture::new();
-    let (_, target) = packaged(&f);
-    let (out, _) = f.run(&["setup"], &[]);
+    let config = f.root.join("xdg-config");
+    let target = f.root.join(PLUGIN);
+    let checkout = config.join("omarchy/plugins/netmojo.omdrop");
+    std::fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+    std::fs::rename(&target, &checkout).unwrap();
+    let (out, ev) = f.run(&["setup"], &[("XDG_CONFIG_HOME", config.to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(!target.exists() && std::fs::symlink_metadata(&target).is_err());
+    assert!(
+        config
+            .join("systemd/user/airdrop-receiver.service")
+            .is_file()
+    );
+    assert!(!target.exists() && !target.is_symlink());
+    assert!(!f.root.join("home/.local/bin/omdrop").is_symlink());
+    assert!(!ev.contains("omarchy-plugin-enable"), "{ev}");
 }
 
 #[test]
@@ -3671,7 +3462,11 @@ fn a_previous_installation_is_kept_without_a_terminal() {
     let (_, target) = packaged(&f);
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(target.join("marker"), "git clone").unwrap();
-    let (out, ev) = f.run(&["setup"], &[("OMDROP_PACKAGE_ROOT", &root_env(&f))]);
+    let link = f.root.join("home/.local/bin/omdrop");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target.join("bin/omdrop"), &link).unwrap();
+    let (out, ev) = f.run(&["setup"], &[]);
+    assert_eq!(std::fs::read_link(link).unwrap(), target.join("bin/omdrop"));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(
         std::fs::read_to_string(target.join("marker")).unwrap(),
@@ -3697,15 +3492,8 @@ fn agree_to_replace(f: &Fixture, env: &[(&str, &str)]) -> Option<(String, PathBu
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(target.join("marker"), "git clone").unwrap();
     std::fs::write(target.join("manifest.json"), r#"{"version": "0.0.1"}"#).unwrap();
-    let mut cmd = f.command_as(
-        &script,
-        &[
-            "-qec",
-            &format!("{} setup", f.omdrop.display()),
-            "/dev/null",
-        ],
-    );
-    cmd.env("OMDROP_PACKAGE_ROOT", root_env(f))
+    let mut cmd = f.command_as(&script, &["-qec", "\"$CLI\" setup", "/dev/null"]);
+    cmd.env("CLI", &f.omdrop)
         .envs(env.iter().copied())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -3809,15 +3597,8 @@ fn end_of_input_keeps_the_previous_installation() {
     let (_, target) = packaged(&f);
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(target.join("marker"), "git clone").unwrap();
-    let mut cmd = f.command_as(
-        &script,
-        &[
-            "-qec",
-            &format!("{} setup", f.omdrop.display()),
-            "/dev/null",
-        ],
-    );
-    cmd.env("OMDROP_PACKAGE_ROOT", root_env(&f))
+    let mut cmd = f.command_as(&script, &["-qec", "\"$CLI\" setup", "/dev/null"]);
+    cmd.env("CLI", &f.omdrop)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -3836,55 +3617,80 @@ fn end_of_input_keeps_the_previous_installation() {
 fn a_failed_widget_add_is_retried_until_it_works_and_not_after() {
     let f = Fixture::new();
     packaged(&f);
-    let root = root_env(&f);
-    let (out, _) = f.run(
-        &["setup"],
-        &[("OMDROP_PACKAGE_ROOT", &root), ("ENABLE_RC", "1")],
-    );
+    let (out, _) = f.run(&["setup"], &[("ENABLE_RC", "1")]);
     assert!(
         text(&out.stderr).contains("The next omdrop setup tries again"),
         "{}",
         text(&out.stderr)
     );
-    f.run(&["setup"], &[("OMDROP_PACKAGE_ROOT", &root)]);
-    let (_, ev) = f.run(&["setup"], &[("OMDROP_PACKAGE_ROOT", &root)]);
+    f.run(&["setup"], &[]);
+    let (_, ev) = f.run(&["setup"], &[]);
     // Once when it failed, once when it worked, and never again: a user who
     // removes the widget keeps it removed.
     assert_eq!(ev.matches("omarchy-plugin-enable").count(), 2, "{ev}");
 }
 
 #[test]
-fn a_packaged_setup_leaves_the_path_link_alone() {
-    // /usr/bin/omdrop is the command; a link to an older copy names the path
-    // under ~/.config, which the package's link takes over.
+fn packaged_setup_retires_only_its_own_old_commands() {
     let f = Fixture::new();
-    let (_, target) = packaged(&f);
+    let (plugin, target) = packaged(&f);
     let link = f.root.join("home/.local/bin/omdrop");
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(target.join("bin/omdrop"), &link).unwrap();
-    let (out, _) = f.run(&["setup"], &[("OMDROP_PACKAGE_ROOT", &root_env(&f))]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert_eq!(
-        std::fs::read_link(&link).unwrap(),
-        target.join("bin/omdrop")
+    // These links can already be broken at upgrade time. Check the initial
+    // setup and subsequent calls when the plugin link is already in place.
+    for old in [
+        target.join("bin/omdrop"),
+        plugin.join("bin/omdrop"),
+        f.root.join("usr/lib/omdrop-core/omdrop"),
+    ] {
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let (out, _) = f.run(&["setup"], &[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!link.is_symlink() && !link.exists(), "{old:?}");
+    }
+    let unrelated = f.root.join("my-tools/omdrop");
+    std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+    let (out, _) = f.run(&["setup"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_link(&link).unwrap(), unrelated);
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, "user command").unwrap();
+    let (out, _) = f.run(&["setup"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "user command");
+}
+
+#[test]
+fn panel_refresh_preserves_success_and_failure_and_does_not_retrigger_on_status() {
+    let f = Fixture::new();
+    write_exec(
+        &f.root.join("bin/omarchy-shell"),
+        "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" >> \"$HOME/refresh\"\nexit 17\n",
     );
+    let calls = f.root.join("home/refresh");
+    let (out, _) = f.run(&["sound", "off"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let refresh = "3\n-q\nnetmojo.omdrop\nrefresh\n";
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), refresh);
+    let (out, _) = f.run(&["receive-mode", "invalid"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let expected = refresh.repeat(2);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+    let (out, _) = f.run(&["status", "--json"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
 }
 
 #[test]
 fn receive_mode_is_saved_atomically_and_reported_without_restarting() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
-    let native = f.root.join("native");
-    std::fs::create_dir(&native).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_omdrop"), native.join("omdrop")).unwrap();
-    write_exec(&native.join("omdrop-receiver"), "#!/bin/sh\nexit 0\n");
-    std::fs::remove_file(&f.omdrop).unwrap();
-    std::os::unix::fs::symlink(native.join("omdrop"), &f.omdrop).unwrap();
-    let native_env = [("OMDROP_IMPLEMENTATION", "")];
-    let (out, _) = f.run(&["receive-mode"], &native_env);
+    let (out, _) = f.run(&["receive-mode"], &[]);
     assert!(out.status.success());
     assert_eq!(out.stdout, b"auto\n");
-    let (out, ev) = f.run(&["receive-mode", "ask"], &native_env);
+    let (out, ev) = f.run(&["receive-mode", "ask"], &[]);
     assert!(
         out.status.success(),
         "{}",
@@ -3898,44 +3704,25 @@ fn receive_mode_is_saved_atomically_and_reported_without_restarting() {
         0o600
     );
     assert!(!ev.contains("restart"));
-    let (out, _) = f.run(&["status", "--json"], &native_env);
+    let (out, _) = f.run(&["status", "--json"], &[]);
     let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(status["receive_mode"], "ask");
-    let (out, _) = f.run(&["receive-mode", "invalid"], &native_env);
+    let (out, _) = f.run(&["receive-mode", "invalid"], &[]);
     assert!(!out.status.success());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "ask\n");
-    let (out, _) = f.run(&["receive-mode", "auto"], &native_env);
+    let (out, _) = f.run(&["receive-mode", "auto"], &[]);
     assert!(out.status.success());
     assert_eq!(out.stdout, b"auto\n");
 }
 
 #[test]
-fn receive_mode_cannot_offer_confirmation_with_the_python_fallback() {
-    let f = Fixture::new();
-    let (out, _) = f.run(&["receive-mode", "ask"], &[]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Rust receiver"));
-    assert!(!f.root.join("home/.config/omdrop/receive-mode").exists());
-}
-
-#[test]
-fn open_links_is_saved_and_reported_and_needs_the_rust_receiver() {
+fn open_links_is_saved_and_reported() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
-    let (out, _) = f.run(&["open-links", "always"], &[]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Rust receiver"));
-    let native = f.root.join("native");
-    std::fs::create_dir(&native).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_omdrop"), native.join("omdrop")).unwrap();
-    write_exec(&native.join("omdrop-receiver"), "#!/bin/sh\nexit 0\n");
-    std::fs::remove_file(&f.omdrop).unwrap();
-    std::os::unix::fs::symlink(native.join("omdrop"), &f.omdrop).unwrap();
-    let native_env = [("OMDROP_IMPLEMENTATION", "")];
-    let (out, _) = f.run(&["open-links"], &native_env);
+    let (out, _) = f.run(&["open-links"], &[]);
     assert_eq!(out.stdout, b"never\n");
     for mode in ["contacts", "always", "never"] {
-        let (out, _) = f.run(&["open-links", mode], &native_env);
+        let (out, _) = f.run(&["open-links", mode], &[]);
         assert!(out.status.success(), "{}", text(&out.stderr));
         let path = f.root.join("home/.config/omdrop/open-links");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{mode}\n"));
@@ -3943,11 +3730,11 @@ fn open_links_is_saved_and_reported_and_needs_the_rust_receiver() {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let (out, _) = f.run(&["status", "--json"], &native_env);
+        let (out, _) = f.run(&["status", "--json"], &[]);
         let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(status["open_links"], mode);
     }
-    let (out, _) = f.run(&["open-links", "everyone"], &native_env);
+    let (out, _) = f.run(&["open-links", "everyone"], &[]);
     assert!(!out.status.success());
 }
 

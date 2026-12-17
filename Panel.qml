@@ -10,7 +10,7 @@ import "EveryBar.js" as EveryBar
 
 // omdrop -- receive files from nearby Apple devices.
 //
-// This panel owns no settings. `bin/omdrop` is the single source of truth: it
+// This panel owns no settings. `/usr/bin/omdrop` is the single source of truth: it
 // asks systemd whether the receiver is up and asks the radio side whether
 // anyone can actually see us, and answers in one JSON line. We poll it while
 // the panel is open and while the bar icon is lit, so the widget stays right
@@ -124,6 +124,7 @@ Panel {
   readonly property int newCount: shownSince < 0 ? 0 : received.filter(function(a) { return a.time > shownSince }).length
 
   function refreshReceived() {
+    if (!installed) return
     if (receivedProc.running) receivedAgain = true
     else receivedProc.running = true
   }
@@ -440,15 +441,32 @@ Panel {
     }
   }
 
-  // Shipped beside this file so the widget works without anything on PATH.
-  readonly property string cli: Qt.resolvedUrl("bin/omdrop").toString().replace("file://", "")
+  readonly property string cli: "/usr/bin/omdrop"
+  readonly property string installer: decodeURIComponent(Qt.resolvedUrl("bin/install-omdrop").toString().replace(/^file:\/\//, ""))
+  property bool canInstall: false
+
+  Process {
+    command: ["/usr/bin/test", "-r", root.installer]
+    running: true
+    onExited: function(code) { root.canInstall = code === 0 }
+  }
+
+  Process {
+    id: installProc
+    // The terminal launcher takes one shell command, not an argument vector.
+    command: ["omarchy-launch-floating-terminal-with-presentation",
+              "/bin/sh '" + root.installer.replace(/'/g, "'\\''") + "'"]
+    onExited: root.refreshStatus()
+  }
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  property bool installed: false      // the CLI answered at all
+  property bool installed: false
+  property bool checked: false
+  onInstalledChanged: if (installed) refreshReceived()
   property bool receiving: false
   property int visibility: -1         // -1 unknown, 0 no, 1 yes
   property int remaining: -1
@@ -653,6 +671,9 @@ Panel {
                                        || (firewallText !== "" && detailText === firewallText)
 
   readonly property string detailText: {
+    if (!checked) return "Checking Omdrop…"
+    if (!installed) return canInstall ? "Install the Omdrop package in a terminal to get started."
+                                     : "The Omdrop command is unavailable. Reinstall the omdrop package."
     if (!usable) return doctorText !== "" ? doctorText
                                           : "Needs the AWDL radio support this plugin's README describes."
     if (settling) return "The radio takes a few seconds to come up."
@@ -1305,7 +1326,9 @@ Panel {
 
   Process {
     id: statusProc
-    command: [root.cli, "status", "--json"]
+    // env reports a missing CLI as an exit code, including on a fresh Marketplace install.
+    command: ["/usr/bin/env", root.cli, "status", "--json"]
+    stderr: StdioCollector {}
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: if (!root.statusStale) root.applyStatus(text)
@@ -1317,6 +1340,7 @@ Panel {
         return
       }
       if (code !== 0) root.installed = false
+      root.checked = true
     }
   }
 
@@ -1342,11 +1366,7 @@ Panel {
           var d = JSON.parse(text)
           var missing = d.missing || []
           root.doctorText = missing.length ? missing[0].say : ""
-          // Both are installed by the same press: the driver is a package to
-          // build, the library a repository package the receiver imports.
-          root.driverInstallable = missing.some(function(m) {
-            return m.id === "driver" || m.id === "library"
-          })
+          root.driverInstallable = missing.some(function(m) { return m.id === "driver" })
           var firewall = missing.filter(function(m) { return m.id === "firewall" })
           root.firewallText = firewall.length ? firewall[0].say : ""
         } catch (e) {
@@ -1405,6 +1425,8 @@ Panel {
   function applyStatus(text) {
     try {
       var s = JSON.parse(text)
+      // Pre-1.0 packages put the legacy dispatcher at the same path.
+      if (!s.version) { installed = false; return }
       if (!receiveModeProc.running) receiveMode = s.receive_mode || ""
       if (!openLinksProc.running) openLinks = s.open_links || ""
       installed = true
@@ -1498,8 +1520,7 @@ Panel {
   }
 
   // `refresh` is how `omdrop on`, `off` and the settings commands, run from a
-  // terminal, show at once rather than at the next poll (bin/omdrop,
-  // panel_refresh). It asks for a status like any other; one already in
+  // terminal, show at once rather than at the next poll. One request already in
   // flight is followed by another.
   IpcHandler {
     target: root.ipcTarget
@@ -1635,18 +1656,20 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          // The one thing a first run can act on from here. Everything else
-          // doctor reports is either a command (`omdrop setup`) or a restart, so
-          // only the missing driver gets a button -- and it opens a terminal
-          // rather than installing anything quietly. Installing a kernel module
-          // is the user's decision, taken at their own sudo prompt. The firewall
-          // rule takes the same press: install-driver adds it, and only it, once
-          // everything else is current.
+          Button {
+            x: root.textColumn
+            visible: root.checked && !root.installed && root.canInstall
+            text: "Install Omdrop"
+            bordered: true
+            foreground: root.foreground
+            onClicked: installProc.running = true
+          }
+
           Button {
             readonly property bool firewall: !root.driverInstallable && root.usable
                                              && root.receiving && root.firewallText !== ""
             x: root.textColumn
-            visible: root.driverInstallable || firewall
+            visible: root.installed && (root.driverInstallable || firewall)
             text: firewall ? "Add the firewall rule" : "Install the Wi-Fi driver"
             bordered: true
             foreground: root.foreground

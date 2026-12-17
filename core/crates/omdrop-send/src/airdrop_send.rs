@@ -160,7 +160,7 @@ options:
   --should-convert      set Files[].ShouldConvertMediaFormats (a real sender's
                         key; off = one variable held)
   --direct HOST:PORT    skip discovery; Discover/Ask/Upload this endpoint
-                        (e.g. \"[::1]:8771\" against a local airdrop-serve)
+                        (e.g. \"[::1]:8771\" against a local omdrop-receiver)
   --af-log AF_LOG       awdl-af-listen output; take the receiver from the
                         newest AirDrop Service Response TLVs in it (address =
                         EUI-64 link-local of the frame source) before browsing

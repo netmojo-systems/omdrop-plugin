@@ -21,13 +21,9 @@ executable per hook in the fixed, root-owned directory
 ```
 
 Backends conflict with each other at the package level, so only one is ever
-installed. Hooks can be written in any language. Today's backends are
-omdrop-awdl (Broadcom firmware AWDL on Apple Silicon Macs),
-omdrop-kait2en-radio (KaiT2en `t2drop` in `awdl-only` mode on Intel T2 Macs
-with Broadcom BCM4364 Wi-Fi), omdrop-bcm4360 (userspace AWDL over Broadcom's
-`wl` driver on Intel BCM4360 MacBooks), and omdrop-owl, from Owly (userspace
-AWDL through Owly's radio service, `owlyd`, on other Wi-Fi cards; its hooks are
-D-Bus clients of `owlyd`).
+installed. Hooks can be written in any language. The [radio backends](../../docs/radio-backend.md)
+are omdrop-awdl (Apple Silicon), omdrop-kait2en-radio (Intel T2),
+omdrop-bcm4360 (Intel Broadcom BCM4360), and omdrop-owl (Owly).
 
 ## Summary
 
@@ -185,8 +181,8 @@ plugin's `omdrop doctor` (omdrop-plugin PR #25, `docs/radio-backend.md`).
 |---|---|---|
 |`backend`|non-empty string, required|Short name, shown to people.|
 |`version`|string|The backend package's version.|
-|`contract`|string|The omdrop-awdl helper contract version the backend follows, compared by the plugin with `vercmp` (PR #25).|
-|`hooks`|integer, required|This contract's version. Core runs only a backend that says `1`, and `omdrop setup`, `omdrop doctor`, and `omdrop install-core` use `"hooks": 1` (with `hardware` not `false`) to offer and install `omdrop-core`.|
+|`contract`|string|The omdrop-awdl helper contract version. This does not replace `hooks`.|
+|`hooks`|integer, required|This contract's version. Core runs only a backend that says `1`.|
 |`hardware`|boolean, required|`false` when this machine has no radio the backend can drive.|
 |`module`|string, optional|omdrop-awdl only: `kernel` when the running kernel's own driver supplies AWDL (its DKMS build stands aside, so the package brings only userspace), `dkms` when AWDL needs the package's build, `unknown` when that cannot be read. Absent from omdrop-awdl before it was added, and treated as `unknown`.|
 |`missing`|array of `{"id","say"}`|Blockers, most fundamental first. `say` is one sentence for the person at the laptop. `driver`, `library`, `service`, and `firewall` are reserved for the plugin.|
@@ -464,12 +460,8 @@ A backend conforms when, with its hooks installed and on its hardware:
 6. No hook writes core's run-directory files.
 7. `peer-watch` exits on `SIGTERM`.
 
-Core-side conformance, which every backend gets without writing a test:
-
-- `cargo test -p omdrop-radio` runs it against the mock backend.
-- `python3 -m unittest discover -s crates/omdrop-radio/tests/python` runs
-  omdrop-awdl's privileged-input and supervisor-lifecycle suites, adapted to
-  drive the binary.
+From `core/`, run `cargo test -p omdrop-radio` as an ordinary user to check
+the supervisor against the mock backend.
 
 ## Changes from the plan's draft
 

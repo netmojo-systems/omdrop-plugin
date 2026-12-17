@@ -45,7 +45,6 @@ impl Bed {
             .env("XDG_CONFIG_HOME", self.path("home/.config"))
             .env("XDG_RUNTIME_DIR", self.path("runtime"))
             .env("STUB_LOG", self.path("stub.log"))
-            .env_remove("OMDROP_IMPLEMENTATION")
             .env_remove("OMDROP_NAME_LOG")
             .stdin(Stdio::null());
         cmd
@@ -198,31 +197,18 @@ fn a_peer_without_a_signal_reading_is_listed() {
 }
 
 #[test]
-fn omdrop_radio_is_used_only_with_backend_hooks() {
-    if Path::new("/usr/lib/omdrop/radio").is_dir() {
-        eprintln!("skipped: radio hooks are installed here");
-        return;
-    }
+fn the_sibling_radio_reports_missing_backend_hooks() {
     let Some(bed) = bed(TWO) else { return };
-    // A sibling omdrop-radio exists, but no backend hooks do: the legacy
-    // helper is the one pkexec is asked to run. pkexec here runs nothing.
-    script(&bed.path("lib/omdrop-radio"), "exit 0\n");
-    script(
-        &bed.path("bin/pkexec"),
-        "echo \"pkexec $*\" >> \"$STUB_LOG\"\nexit 126\n",
-    );
+    let radio = bed.path("lib/omdrop-radio");
+    script(&radio, "echo 'missing backend hooks' >&2\nexit 3\n");
     let out = bed
         .command(&["--list"])
         .env_remove("OMDROP_DISCOVERABLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(4));
-    let log = bed.log();
-    assert!(
-        log.contains("pkexec /usr/lib/omdrop/omdrop-discoverable peers"),
-        "{log}"
-    );
-    assert!(!log.contains("omdrop-radio"), "{log}");
+    assert_eq!(bed.log(), format!("pkexec {} peers\n", radio.display()));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing backend hooks"));
 }
 
 #[test]
@@ -331,20 +317,4 @@ fn a_wake_that_fails_to_register_says_why() {
         "{err}"
     );
     assert_eq!(out.status.code(), Some(3));
-}
-
-#[test]
-fn an_unknown_implementation_is_refused_before_anything_runs() {
-    let Some(bed) = bed(TWO) else { return };
-    let out = bed
-        .command(&["--list"])
-        .env("OMDROP_IMPLEMENTATION", "pyhton")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        "send-to-peer: OMDROP_IMPLEMENTATION must be python or rust, not \"pyhton\"\n"
-    );
-    assert_eq!(bed.log(), "", "nothing may run");
 }

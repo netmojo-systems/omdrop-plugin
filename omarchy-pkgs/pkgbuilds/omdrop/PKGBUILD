@@ -7,22 +7,16 @@
 #
 # The plugin goes to /usr/share/omdrop, and `omdrop setup` links it into each
 # user's ~/.config/omarchy/plugins, as a package cannot write into a home
-# directory. /usr/bin/omdrop is the plugin's bin/omdrop, never core's binary:
-# that script applies CORE_MIN, OMDROP_IMPLEMENTATION and the hooks check
-# before it hands a command to core at /usr/lib/omdrop-core/omdrop.
+# directory. The CLI lives on PATH; only the radio helper runs under polkit.
 
 pkgname=omdrop
-pkgver=0.22.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="AirDrop for Omarchy: send and receive files with nearby Apple devices (bar widget, omdrop command, omdrop-core)"
 arch=('aarch64' 'x86_64')
 url="https://github.com/netmojo-systems/omdrop-plugin"
 license=('MIT')
-# Core's programs run openssl, pkexec, systemd and ip. The bash and Python
-# programs, which run where the radio backend has no omdrop-core hooks, need
-# Python, its archive library and libkeyutils.
-depends=('glibc' 'gcc-libs' 'openssl' 'polkit' 'systemd' 'iproute2'
-         'bash' 'python' 'python-libarchive-c' 'keyutils')
+depends=('glibc' 'gcc-libs' 'openssl' 'polkit' 'systemd' 'iproute2')
 makedepends=('cargo')
 checkdepends=('dbus')
 optdepends=('brcmfmac-awdl-dkms: the radio on Apple Silicon Macs'
@@ -31,23 +25,21 @@ optdepends=('brcmfmac-awdl-dkms: the radio on Apple Silicon Macs'
             'ufw: the narrow firewall rule for the receiver'
             'wl-clipboard: copy a received link or photo'
             'libheif: put received HEIC photos on the clipboard as JPEG'
-            'python-gobject: the file chooser for send --pick and dir --pick'
+            'libnotify: receive confirmation notifications outside Omarchy'
             'xdg-desktop-portal: the file chooser for send --pick and dir --pick')
-# The package carries omdrop-core; `omdrop install-core` builds the same
-# programs as a package of that name.
-provides=('omdrop-core')
+provides=("omdrop-core=$pkgver")
 conflicts=('omdrop-core')
 options=('!lto' '!debug')
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")
 # Filled in after the tag is pushed: the tagged commit cannot carry its own archive's hash.
-sha256sums=('5566d1e4b9c9195830eca3d299f41afdd77b255dcd51514eed33df94e5433e2b')
+sha256sums=()
 
 _src() { printf '%s/omdrop-plugin-%s' "${srcdir}" "${pkgver}"; }
 _target() { rustc -vV | sed -n 's/^host: //p'; }
 
 # Fixed prefixes for the paths rustc compiles into the binaries, so they name
-# neither the builder's home nor where the build ran (see core/PKGBUILD).
+# neither the builder's home nor where the build ran.
 _cargo_env() {
   export CARGO_HOME="${srcdir}/cargo-home" CARGO_TARGET_DIR="${srcdir}/target"
   local sysroot; sysroot=$(rustc --print sysroot)
@@ -64,38 +56,36 @@ build() {
   cd "$(_src)/core"
   _cargo_env
   cargo build --frozen --release --workspace
+  # Keep the production binaries separate: check() enables test-only identity fixtures.
+  install -Dm755 -t "${srcdir}/bin" "${CARGO_TARGET_DIR}"/release/{omdrop,omdrop-radio,omdrop-receiver,omdrop-adv,airdrop-send,send-to-peer}
 }
 
 check() {
   cd "$(_src)/core"
   _cargo_env
   cargo test --frozen --release --workspace
+
+  # Without a fixture root even a test build rejects this option.
+  local rc=0
+  OMDROP_CLI_TEST_ROOT="$srcdir" "$srcdir/bin/omdrop" __identity --fixture-keys >/dev/null 2>&1 || rc=$?
+  if (( rc != 2 )); then
+    printf 'Expected the staged CLI to reject --fixture-keys with exit 2, got %s\n' "$rc" >&2
+    return 1
+  fi
 }
 
 package() {
   local src; src=$(_src)
   local share="${pkgdir}/usr/share/omdrop"
 
-  # The plugin, as `omarchy plugin add` would clone it, minus what only
-  # development needs: core's source, the tests, CI and this recipe. Without
-  # core/PKGBUILD the plugin never offers to build or update core itself.
   install -Dm644 -t "${share}" "${src}"/{manifest.json,Panel.qml,Radar.qml,OmdropIcon.qml,EveryBar.js,preview.png,README.md,LICENSE}
-  install -Dm755 -t "${share}/bin" "${src}/bin/omdrop"
-  install -Dm644 -t "${share}/bin" "${src}"/bin/*.py
-  cp -r --no-preserve=ownership "${src}/bin/apple-ca" "${share}/bin/"
-  cp -r --no-preserve=ownership "${src}/share" "${src}/skills" "${src}/docs" "${share}/"
-  # The two Python programs that run directly, as in the repository.
-  chmod 755 "${share}/bin"/{airdrop-serve.py,pick.py}
+  install -Dm644 -t "${share}/share" "${src}/share/airdrop-receiver.service"
+  install -Dm644 -t "${share}/share/sounds" "${src}"/share/sounds/*.wav
+  cp -r --no-preserve=ownership "${src}/skills" "${src}/docs" "${share}/"
 
-  # The one command: the plugin's script, which decides whether core runs.
-  install -d "${pkgdir}/usr/bin"
-  ln -s /usr/share/omdrop/bin/omdrop "${pkgdir}/usr/bin/omdrop"
-
-  # Core's programs, in a root-owned directory off PATH: the polkit action
-  # binds to one exact path, and a helper anywhere a user can write would
-  # hand that user root.
-  local bin="${srcdir}/target/release" lib="${pkgdir}/usr/lib/omdrop-core" prog
-  for prog in omdrop omdrop-radio omdrop-receiver omdrop-adv airdrop-send send-to-peer; do
+  local bin="${srcdir}/bin" lib="${pkgdir}/usr/lib/omdrop-core" prog
+  install -Dm755 "${bin}/omdrop" "${pkgdir}/usr/bin/omdrop"
+  for prog in omdrop-radio omdrop-receiver omdrop-adv airdrop-send send-to-peer; do
     install -Dm755 "${bin}/${prog}" "${lib}/${prog}"
   done
   install -Dm644 "${src}/core/packaging/org.omarchy.omdrop.radio.policy" \

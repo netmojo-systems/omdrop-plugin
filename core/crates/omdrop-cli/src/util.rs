@@ -50,6 +50,48 @@ pub fn run_cleanup() {
 pub fn exit(code: i32) -> ! {
     let _ = io::stdout().flush();
     run_cleanup();
+    // A failed start can change the window too; never refresh on the panel's own status poll.
+    if let Some(cmd) = std::env::args_os().nth(1)
+        && matches!(
+            cmd.as_bytes(),
+            b"on"
+                | b"start"
+                | b"off"
+                | b"stop"
+                | b"toggle"
+                | b"resume"
+                | b"name"
+                | b"dir"
+                | b"sound"
+                | b"limit"
+                | b"receive-mode"
+                | b"open-links"
+                | b"visibility"
+                | b"vis"
+                | b"viz"
+                | b"senders"
+                | b"identity"
+                | b"handle"
+        )
+        && have("omarchy-shell")
+    {
+        use std::process::{Command, Stdio};
+
+        let _ = Command::new("timeout")
+            .args([
+                "-k",
+                "1",
+                "2",
+                "omarchy-shell",
+                "-q",
+                crate::ctx::PLUGIN_ID,
+                "refresh",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     std::process::exit(code)
 }
 

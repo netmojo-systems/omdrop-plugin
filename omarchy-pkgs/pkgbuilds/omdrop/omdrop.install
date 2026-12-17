@@ -7,8 +7,12 @@ Omdrop is installed. Each user who wants it runs, once:
 That adds Omdrop to the bar and installs the receiver service. The full
 path matters if you installed Omdrop with `omarchy plugin add` before: a
 plain `omdrop` may still run that copy. setup asks before replacing it.
-The radio comes from a separate package: brcmfmac-awdl-dkms on an Apple
-Silicon Mac, omdrop-owl on other Wi-Fi cards. `omdrop doctor` says what
-is missing.
+Run `omdrop doctor` to check which radio backend your Wi-Fi needs.
 MSG
+}
+
+post_upgrade() {
+  if [ "$(vercmp "$2" 1.0.0-1)" -lt 0 ]; then
+    post_install
+  fi
 }

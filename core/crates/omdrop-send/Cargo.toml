@@ -1,6 +1,6 @@
 [package]
 name = "omdrop-send"
-description = "Omdrop AirDrop sender (replaces airdrop-send.py and send-to-peer)"
+description = "Omdrop AirDrop sender and peer discovery"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

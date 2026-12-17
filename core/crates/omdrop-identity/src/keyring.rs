@@ -302,7 +302,7 @@ impl<O: KeyOps> Keyring for KernelKeyring<O> {
 }
 
 /// An in-memory keyring for tests: one key, a timeout, revoke.
-#[cfg(test)]
+#[cfg(any(test, feature = "cli-test-fixture"))]
 pub(crate) mod fake {
     use super::*;
     use std::cell::RefCell;

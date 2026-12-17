@@ -1043,6 +1043,6 @@ fn usage_errors_and_help_never_reach_the_users_files() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out),
-        "usage: identity.py status [-h] [--json]\n\noptions:\n  -h, --help  show this help message and exit\n  --json\n"
+        "usage: omdrop identity status [-h] [--json]\n\noptions:\n  -h, --help  show this help message and exit\n  --json\n"
     );
 }

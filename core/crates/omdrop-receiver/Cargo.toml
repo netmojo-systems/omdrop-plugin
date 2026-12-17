@@ -1,6 +1,6 @@
 [package]
 name = "omdrop-receiver"
-description = "Omdrop AirDrop receiver (replaces airdrop-serve.py)"
+description = "Omdrop AirDrop receiver"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

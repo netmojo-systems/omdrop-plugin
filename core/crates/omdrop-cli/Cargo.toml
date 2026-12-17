@@ -23,4 +23,5 @@ toml_edit.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
+omdrop-identity = { workspace = true, features = ["cli-test-fixture"] }
 tempfile.workspace = true

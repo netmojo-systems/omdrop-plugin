@@ -10,7 +10,7 @@ description: >
 
 # Omdrop: AirDrop from Omarchy
 
-Omdrop is the `omdrop` command, installed by the Omdrop shell plugin. It speaks
+The `omdrop` package installs `/usr/bin/omdrop`. It speaks
 AirDrop to nearby Apple devices over the Wi-Fi radio. Run
 `omdrop help` for every command; this file covers what an agent needs.
 
@@ -34,17 +34,14 @@ omdrop send NAME URL...         # web links: they open in NAME's browser
 ```
 
 - **NAME** is the device's name as its owner sees it (`MyMac`, `Alex's iPhone`),
-  matched case-insensitively. With `omdrop-core` running its own sender or an
-  `omdrop-awdl` 0.10.1+ sender, `send` picks the first device whose whole name
-  matches as soon as it answers. Otherwise it waits for the full lookup and
-  prefers an exact match over a partial match. If the user gave a name, pass
-  it as given.
+  matched case-insensitively. An exact match wins over a longer name that
+  contains it. The first exact match ends discovery immediately. If two
+  devices share a name, ask the user to choose an address and use `--to`.
 - **`send` turns Omdrop on when it's off**, for its usual window (10
   minutes), then keeps asking nearby devices for their names for up to two
   minutes, printing each device it hears. Let it run: a device can take a
-  minute or more to be heard. With `omdrop-core`, cancelling a send before its
-  automatic start finishes undoes that start. A send without a NAME needs Omdrop
-  on first.
+  minute or more to be heard. A send without a NAME needs Omdrop on first.
+  Canceling before startup finishes undoes that start.
 - **Send a web page as its URL**, never as a file. `omdrop send MyMac
   https://example.com/` opens the page in a browser tab on a Mac. A `.webloc`
   or `.url` file holding a web link is sent as that link automatically.
@@ -76,26 +73,27 @@ omdrop send NAME URL...         # web links: they open in NAME's browser
 
 ```bash
 omdrop status                   # on or off, time left, the name others see
+omdrop received                 # five newest files received since login
+omdrop doctor                   # check the backend, firewall, and setup
 omdrop on 10m                   # receive for 10 minutes ("forever", "once")
 omdrop off                      # stop; refuses while a send is running
 omdrop peers -n                 # nearby devices, with names
-omdrop received                 # the five newest files received since login (omdrop-core)
 omdrop dir                      # where received files land (~/Downloads)
-omdrop doctor                   # check backend, firewall, and setup readiness
 ```
 
 Turning Omdrop on makes this computer visible to nearby devices. Do that only
-when the user asks to receive, or as part of a send they asked for. Received
-links arrive as `.url` files in the download folder. With `omdrop-core`,
-`omdrop open-links never|contacts|always` controls whether web links (`http` or
-`https`) also open automatically in the browser (default `never`, capped at 15
-per minute).
+when the user asks to receive, or as part of a send they asked for.
+
+`omdrop receive-mode` shows `auto` (default) or `ask`. In `ask` mode, the
+user must accept before Omdrop saves files or opens links. Received links
+are saved as `.url` or `.webloc` files. `omdrop open-links never|contacts|always`
+controls automatic opening: never (default), verified known senders only,
+or everyone allowed to send. At most 15 links open automatically per minute.
 
 ## Don'ts
 
 - Don't run `omdrop` with `sudo`, and don't edit files under
   `~/.config/omarchy/plugins/netmojo.omdrop/`.
-- Don't change `omdrop visibility`, `omdrop receive-mode` (`auto` vs `ask`),
-  `omdrop open-links` (`never`, `contacts`, or `always`), `omdrop name`,
-  `omdrop identity`, or the known senders unless the user asks for that
-  specifically.
+- Don't change `omdrop visibility`, `omdrop name`, `omdrop identity`,
+  `omdrop receive-mode`, `omdrop open-links`, or the known senders unless
+  the user asks for that specifically.

@@ -1,9 +1,9 @@
 //! `omdrop-adv ble|mdns|announce ARGS...`: one advertiser per process.
 
 const USAGE: &str = "usage: omdrop-adv {ble,mdns,announce} [options]\n\n  \
-ble       BLE Continuity AirDrop advert (ble-airdrop-adv.py)\n  \
-mdns      awdl0 mDNS responder (awdl-mdns-respond.py)\n  \
-announce  AWDL _airdrop._tcp announcements (awdl-airdrop-adv.py)\n\n\
+ble       BLE Continuity AirDrop advert\n  \
+mdns      awdl0 mDNS responder\n  \
+announce  AWDL _airdrop._tcp announcements\n\n\
 'omdrop-adv COMMAND --help' lists a command's options.\n";
 
 fn main() {

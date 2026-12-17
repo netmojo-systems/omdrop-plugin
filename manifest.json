@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "netmojo.omdrop",
   "name": "Omdrop - AirDrop for Omarchy",
-  "version": "0.22.0",
+  "version": "1.0.0",
   "author": "Brent Kearney",
   "license": "MIT",
-  "description": "Send and receive files with nearby Apple devices over AirDrop, on Macs and PCs running Omarchy. Marketplace review lags releases; to install the latest version straight from GitHub, run: omarchy plugin add https://github.com/netmojo-systems/omdrop-plugin.git",
+  "description": "Send and receive files with nearby Apple devices over AirDrop. Open the widget to install the Omdrop package, then run omdrop doctor to check your Wi-Fi backend.",
   "kinds": [
     "bar-widget"
   ],

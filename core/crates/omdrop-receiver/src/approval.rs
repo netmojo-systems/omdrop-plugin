@@ -286,11 +286,23 @@ pub fn request(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> bool {
     outcome == Outcome::Accepted
 }
 
+/// The package splits the CLI from its helpers. A development build keeps
+/// them together. Never let PATH select the recipient of a reply token.
+fn answer_command(receiver: &Path) -> Option<PathBuf> {
+    let dir = receiver.parent()?;
+    Some(if dir == Path::new("/usr/lib/omdrop-core") {
+        PathBuf::from("/usr/bin/omdrop")
+    } else {
+        dir.join("omdrop")
+    })
+}
+
 fn ask_desktop(ask: &Dictionary, cancelled: &dyn Fn() -> bool) -> Outcome {
     let backend = if which("omarchy-notification-send").is_some() {
         let Some(answer_command) = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|p| p.join("omdrop")))
+            .as_deref()
+            .and_then(answer_command)
         else {
             return Outcome::Failed("cannot locate the omdrop command for the buttons".into());
         };
@@ -1172,7 +1184,8 @@ mod tests {
         );
         let backend = Backend::Omarchy {
             program: path,
-            answer_command: PathBuf::from("/installed/omdrop"),
+            answer_command: answer_command(Path::new("/usr/lib/omdrop-core/omdrop-receiver"))
+                .unwrap(),
         };
         let requests = dir.path().join("requests");
         for (answer, expected) in [
@@ -1221,7 +1234,7 @@ mod tests {
                 .split_once("\nomarchy-actions\ns\n")
                 .and_then(|(_, rest)| rest.lines().next())
                 .expect("buttons on the wire");
-            let button = |label: &str, answer: &str| serde_json::json!({"label": label, "argv": ["/installed/omdrop", "receive-answer", token, answer]});
+            let button = |label: &str, answer: &str| serde_json::json!({"label": label, "argv": ["/usr/bin/omdrop", "receive-answer", token, answer]});
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(sent).unwrap(),
                 serde_json::json!([button("Accept", "accept"), button("Decline", "decline")]),
@@ -1235,7 +1248,7 @@ mod tests {
                 .expect("card click on the wire");
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(click).unwrap(),
-                serde_json::json!(["/installed/omdrop", "receive-answer", token, "click"])
+                serde_json::json!(["/usr/bin/omdrop", "receive-answer", token, "click"])
             );
             assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0);
             std::fs::remove_file(&args).unwrap();

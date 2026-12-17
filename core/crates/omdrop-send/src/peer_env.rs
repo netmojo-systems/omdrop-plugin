@@ -2,12 +2,8 @@
 //! BLE wake advertiser, TCP knocks on awdl0, in-process /Discover name
 //! lookups, and the `airdrop-send` program.
 //!
-//! Programs are found the omdrop-core way: `OMDROP_DISCOVERABLE` names the
-//! radio helper outright; otherwise a Rust sibling in the directory of this
-//! executable (`omdrop-radio`, `omdrop-adv`, `airdrop-send`), falling back to
-//! the legacy program in `/usr/lib/omdrop/`. `omdrop-radio` counts only when
-//! a radio backend's hooks are installed. `OMDROP_IMPLEMENTATION=python`
-//! prefers the legacy programs; `rust`, or unset, prefers these.
+//! `omdrop-radio`, `omdrop-adv` and `airdrop-send` live beside this
+//! executable. Only the radio helper has an override, `OMDROP_DISCOVERABLE`.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -29,12 +25,6 @@ use crate::send_to_peer::{
     parse_peer_table,
 };
 
-const LEGACY_DIR: &str = "/usr/lib/omdrop";
-/// Where a radio backend installs the hooks `omdrop-radio` delegates to.
-/// A constant, not a setting: whether hooks exist is a fact about the
-/// installed system, not something the caller's environment may claim.
-const RADIO_HOOKS_DIR: &str = "/usr/lib/omdrop/radio";
-
 /// The running wake advertiser, where the signal handler can reach it.
 static WAKE: Mutex<Option<Child>> = Mutex::new(None);
 /// The running sender's pid, likewise (0: none).
@@ -46,97 +36,19 @@ fn wake_slot() -> MutexGuard<'static, Option<Child>> {
     WAKE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `OMDROP_IMPLEMENTATION`: `python` prefers the legacy programs, `rust` or
-/// unset prefers ours. Anything else is refused, so a typo cannot quietly
-/// pick a stack.
-pub fn prefer_legacy_checked() -> Result<bool, String> {
-    match std::env::var("OMDROP_IMPLEMENTATION").as_deref() {
-        Ok("python") => Ok(true),
-        Ok("rust") | Ok("") | Err(_) => Ok(false),
-        Ok(other) => Err(format!(
-            "OMDROP_IMPLEMENTATION must be python or rust, not {other:?}"
-        )),
-    }
-}
-
-fn prefer_legacy() -> bool {
-    prefer_legacy_checked().unwrap_or(false)
-}
-
-/// The directory of this executable, symlinks resolved.
-fn own_dir() -> Option<PathBuf> {
+fn sibling(name: &str) -> PathBuf {
     std::env::current_exe()
-        .ok()?
-        .parent()
-        .map(Path::to_path_buf)
+        .map(|exe| exe.with_file_name(name))
+        .unwrap_or_else(|_| Path::new("/usr/lib/omdrop-core").join(name))
 }
 
-/// A Rust sibling and a legacy program, in preference order; the first that
-/// exists, else the first.
-fn choose(rust: Option<PathBuf>, legacy: PathBuf) -> (PathBuf, bool) {
-    let mut order: Vec<(PathBuf, bool)> = Vec::new();
-    if prefer_legacy() {
-        order.push((legacy.clone(), true));
-        order.extend(rust.map(|r| (r, false)));
-    } else {
-        order.extend(rust.map(|r| (r, false)));
-        order.push((legacy.clone(), true));
-    }
-    order
-        .iter()
-        .find(|(p, _)| p.exists())
-        .cloned()
-        .unwrap_or_else(|| order.first().cloned().unwrap_or((legacy, true)))
-}
-
-/// The root helper `peers` runs through pkexec: `OMDROP_DISCOVERABLE` if
-/// set; else `omdrop-radio` beside this executable, but only when a backend's
-/// hooks are installed (without them it cannot read a peer table); else the
-/// legacy `omdrop-discoverable`. The same rule as `omdrop`'s.
+/// The root helper `peers` runs through pkexec. Missing backend hooks are
+/// reported by the helper, not a reason to select a different program.
 pub fn helper_path() -> PathBuf {
-    if let Some(v) = std::env::var_os("OMDROP_DISCOVERABLE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(v);
-    }
-    let hooks = Path::new(RADIO_HOOKS_DIR).is_dir();
-    choose(
-        own_dir().filter(|_| hooks).map(|d| d.join("omdrop-radio")),
-        Path::new(LEGACY_DIR).join("omdrop-discoverable"),
-    )
-    .0
-}
-
-/// The wake advertiser's argv for `seconds`, or `None` when none is installed.
-pub fn advertiser_command(seconds: f64) -> Option<Vec<String>> {
-    let (path, legacy) = choose(
-        own_dir().map(|d| d.join("omdrop-adv")),
-        Path::new(LEGACY_DIR).join("ble-airdrop-adv.py"),
-    );
-    if !path.exists() {
-        return None;
-    }
-    let secs = (seconds.trunc() as i64).max(1).to_string();
-    let path = path.to_string_lossy().into_owned();
-    let mut cmd = if legacy {
-        vec!["python3".to_owned(), path]
-    } else {
-        vec![path, "ble".to_owned()]
-    };
-    cmd.extend(["--arm", "A", "--seconds", &secs, "--interval-ms", "100"].map(str::to_owned));
-    Some(cmd)
-}
-
-/// The sender's argv prefix.
-pub fn sender_command() -> Vec<String> {
-    let (path, legacy) = choose(
-        own_dir().map(|d| d.join("airdrop-send")),
-        Path::new(LEGACY_DIR).join("airdrop-send.py"),
-    );
-    let path = path.to_string_lossy().into_owned();
-    if legacy {
-        vec!["python3".to_owned(), path]
-    } else {
-        vec![path]
-    }
+    std::env::var_os("OMDROP_DISCOVERABLE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sibling("omdrop-radio"))
 }
 
 /// A command whose child starts with no blocked signals. This process
@@ -264,16 +176,16 @@ fn readable(fd: &File, timeout: Duration) -> bool {
 /// its hash-source line and START in one flush; a reader that consumed both
 /// and then waited would time out five seconds after the advert was up.
 fn wake_start(seconds: f64) -> (bool, Option<String>) {
-    let Some(argv) = advertiser_command(seconds) else {
+    let advertiser = sibling("omdrop-adv");
+    if !advertiser.is_file() {
         return (false, None);
-    };
-    let Some((prog, rest)) = argv.split_first() else {
-        return (false, None);
-    };
+    }
     let spawned = pipe().and_then(|(r, w)| {
         let w2 = w.try_clone()?;
-        let child = command(prog)
-            .args(rest)
+        let child = command(advertiser)
+            .args(["ble", "--arm", "A", "--seconds"])
+            .arg((seconds.trunc() as i64).max(1).to_string())
+            .args(["--interval-ms", "100"])
             .stdin(Stdio::null())
             .stdout(Stdio::from(w))
             .stderr(Stdio::from(w2))
@@ -646,7 +558,7 @@ impl Env for RealEnv {
     }
 
     fn sender_command(&self) -> Vec<String> {
-        sender_command()
+        vec![sibling("airdrop-send").to_string_lossy().into_owned()]
     }
 
     fn run_sender(&self, cmd: &[String]) -> i32 {
