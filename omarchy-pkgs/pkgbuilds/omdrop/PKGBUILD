@@ -33,7 +33,7 @@ options=('!lto' '!debug')
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")
 # Pinned after the tag is pushed, as a tagged commit cannot carry its own archive's hash; until then makepkg refuses to build.
-sha256sums=()
+sha256sums=('5c95b111105962afae6ff0b35e039f9941d818a66812f8f1dfc662cd5a3aafff')
 
 _src() { printf '%s/omdrop-plugin-%s' "${srcdir}" "${pkgver}"; }
 _target() { rustc -vV | sed -n 's/^host: //p'; }
