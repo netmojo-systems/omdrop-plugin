@@ -35,8 +35,9 @@ omdrop send NAME URL...         # web links: they open in NAME's browser
 
 - **NAME** is the device's name as its owner sees it (`MyMac`, `Alex's iPhone`),
   matched case-insensitively. An exact match wins over a longer name that
-  contains it. The first exact match ends discovery immediately. If two
-  devices share a name, ask the user to choose an address and use `--to`.
+  contains it. Discovery runs to its end before a device is chosen. If two
+  devices share a name, nothing is sent: ask the user to choose an address
+  and use `--to`.
 - **`send` turns Omdrop on when it's off**, for its usual window (10
   minutes), then keeps asking nearby devices for their names for up to two
   minutes, printing each device it hears. Let it run: a device can take a

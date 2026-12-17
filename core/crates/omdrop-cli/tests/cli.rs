@@ -1460,6 +1460,20 @@ fn a_clean_sender_refuses_two_devices_answering_the_same_exact_name() {
 }
 
 #[test]
+fn a_lookup_that_times_out_after_an_exact_answer_sends_nothing() {
+    // "hume" answers at once, but the lookup outlives OMDROP_NAME_WAIT.
+    let (out, ev) = first_send(
+        "hume",
+        Sender::Sibling,
+        &[("PENDING_SECS", "10"), ("OMDROP_NAME_WAIT", "1")],
+    );
+    assert_ne!(out.status.code(), Some(0), "{ev}");
+    let err = text(&out.stderr);
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert!(!ev.contains("sent "), "{ev}");
+}
+
+#[test]
 fn an_overridden_sender_still_finishes_the_whole_lookup() {
     let (out, ev) = first_send("hume", Sender::Override, &[("PENDING_SECS", "2")]);
     assert_eq!(out.status.code(), Some(0), "{}{ev}", text(&out.stderr));
