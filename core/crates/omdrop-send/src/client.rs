@@ -663,11 +663,11 @@ impl UploadPhase {
 /// `TCP_USER_TIMEOUT`; `EPIPE` does not prove peer FIN/RST).
 fn classify_upload_error(err: &io::Error) -> &'static str {
     if let Some(py) = err.get_ref().and_then(|e| e.downcast_ref::<PyErr>()) {
-        return match py.class {
-            "TimeoutError" => "deadline_timeout",
-            "RemoteDisconnected" => "eof",
-            _ => "unknown",
-        };
+        match py.class {
+            "TimeoutError" => return "deadline_timeout",
+            "RemoteDisconnected" => return "eof",
+            _ => {}
+        }
     }
     match (err.kind(), err.raw_os_error()) {
         (_, Some(libc::EAGAIN)) => "would_block",
@@ -902,6 +902,28 @@ mod tests {
         assert_eq!(
             classify_upload_error(&PyErr::new("RemoteDisconnected", "gone").into_io()),
             "eof"
+        );
+        let early_eof = io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            PyErr::new(
+                "IncompleteRead",
+                "connection closed inside the response head",
+            ),
+        );
+        assert_eq!(classify_upload_error(&early_eof), "eof");
+        assert_eq!(
+            PyErr::from_io(&early_eof).repr,
+            "IncompleteRead('connection closed inside the response head')"
+        );
+        assert_eq!(
+            classify_upload_error(&PyErr::new("IncompleteRead", "invalid chunk size").into_io()),
+            "unknown"
+        );
+        assert_eq!(
+            classify_upload_error(
+                &PyErr::new("IncompleteRead", "chunk not followed by CRLF").into_io()
+            ),
+            "unknown"
         );
         assert_eq!(
             classify_upload_error(&io::Error::from_raw_os_error(libc::ECONNRESET)),

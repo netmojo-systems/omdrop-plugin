@@ -705,17 +705,15 @@ impl Conn {
             if n == 0 {
                 self.closed = true;
                 return Err(if had == 0 {
-                    PyErr::new(
+                    eof_pyerr(
                         "RemoteDisconnected",
                         "Remote end closed connection without response",
                     )
-                    .into_io()
                 } else {
-                    PyErr::new(
+                    eof_pyerr(
                         "IncompleteRead",
                         "connection closed inside the response head",
                     )
-                    .into_io()
                 });
             }
         }
@@ -725,15 +723,14 @@ impl Conn {
         while self.rbuf.len() < n {
             if self.fill_or_eof()? == 0 {
                 self.closed = true;
-                return Err(PyErr::new(
+                return Err(eof_pyerr(
                     "IncompleteRead",
                     &format!(
                         "{} bytes read, {} more expected",
                         self.rbuf.len(),
                         n - self.rbuf.len()
                     ),
-                )
-                .into_io());
+                ));
             }
         }
         Ok(self.rbuf.drain(..n).collect())
@@ -750,11 +747,10 @@ impl Conn {
             }
             if self.fill_or_eof()? == 0 {
                 self.closed = true;
-                return Err(PyErr::new(
+                return Err(eof_pyerr(
                     "IncompleteRead",
                     "connection closed inside a chunked body",
-                )
-                .into_io());
+                ));
             }
         }
     }
@@ -810,6 +806,13 @@ enum Framing {
 
 fn bad_status(why: &str) -> io::Error {
     PyErr::new("BadStatusLine", why).into_io()
+}
+
+/// Tag genuine EOF HTTP errors with `ErrorKind::UnexpectedEof` while preserving
+/// their exact `PyErr` class/repr, distinguishing early close from malformed
+/// chunk framing that also uses `IncompleteRead`.
+fn eof_pyerr(class: &'static str, message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, PyErr::new(class, message))
 }
 
 /// HTTP/1.1 chunked transfer coding over a writer.

@@ -41,6 +41,8 @@ enum Peer {
     SilentHandshake,
     /// Completes TLS, reads the request, sends half a response, stalls.
     HalfResponse,
+    /// Completes TLS, drains a chunked request, sends a truncated response, and closes.
+    TruncatedBody,
     /// Completes TLS, then sends the response one byte every 300 ms.
     Trickle,
 }
@@ -61,15 +63,28 @@ fn serve(m: &Material, how: Peer) -> u16 {
         }
         let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), sock);
         let mut buf = [0u8; 4096];
-        let _ = tls.read(&mut buf);
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc";
         match how {
             Peer::HalfResponse => {
+                let _ = tls.read(&mut buf);
                 let _ = tls.write_all(answer);
                 let _ = tls.flush();
                 std::thread::sleep(Duration::from_secs(30));
             }
+            Peer::TruncatedBody => {
+                let mut req = Vec::new();
+                while !req.windows(5).any(|w| w == b"0\r\n\r\n") {
+                    match tls.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = tls.write_all(answer);
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
             Peer::Trickle => {
+                let _ = tls.read(&mut buf);
                 for b in answer.iter().chain(std::iter::repeat(&b'x')).take(400) {
                     if tls.write_all(&[*b]).and_then(|()| tls.flush()).is_err() {
                         return;
@@ -256,6 +271,53 @@ fn upload_failure_preserves_original_error_and_drops_connection() {
     assert!(diag.contains("observed=would_block"), "{diag}");
     assert!(diag.contains(&format!("errno={}", libc::EAGAIN)), "{diag}");
     assert!(diag.contains("state=ESTABLISHED(1)"), "{diag}");
+    assert!(diag.contains("snd_mss="), "{diag}");
+    assert!(diag.contains("rto="), "{diag}");
+}
+
+#[test]
+fn upload_early_eof_logs_eof_and_preserves_incomplete_read() {
+    let m = material();
+    let port = serve(&m, Peer::TruncatedBody);
+    let tls = client_config(&identity(&m.cert, &m.key, None)).unwrap();
+    let ep = Endpoint::resolve("127.0.0.1", port, "lo").unwrap();
+    let sender = Sender {
+        tls,
+        record: None,
+        computer_name: "test".to_owned(),
+        computer_model: "Linux".to_owned(),
+        service_id: "001122334455".to_owned(),
+        iface: "lo".to_owned(),
+        verbose: false,
+        auth_tag: None,
+        should_convert: false,
+        op_timeout: Some(Duration::from_secs(2)),
+        bound_upload: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("payload.bin");
+    std::fs::write(&file, b"hello early eof").unwrap();
+    let out = Outgoing::new(&file).unwrap();
+    let log = Logger::capture();
+    let mut client = Client::new(&sender, ep, &log);
+    let err = client
+        .upload(&[out])
+        .expect_err("truncated response must fail upload");
+    assert_eq!(
+        PyErr::from_io(&err).repr,
+        "IncompleteRead('3 bytes read, 97 more expected')"
+    );
+    assert!(client.conn.is_none());
+    let warnings: Vec<String> = log
+        .captured()
+        .into_iter()
+        .filter(|line| line.starts_with("WARNING:airdrop:upload failure: "))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let diag = &warnings[0];
+    assert!(diag.contains("phase=response_read"), "{diag}");
+    assert!(diag.contains("observed=eof"), "{diag}");
+    assert!(diag.contains("errno=none"), "{diag}");
     assert!(diag.contains("snd_mss="), "{diag}");
     assert!(diag.contains("rto="), "{diag}");
 }
