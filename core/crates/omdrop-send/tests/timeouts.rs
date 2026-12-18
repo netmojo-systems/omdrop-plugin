@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use omdrop_proto::tls::{ClientAuth, client_config, server_config};
+use omdrop_send::client::{Client, Outgoing, Sender};
 use omdrop_send::error::PyErr;
-use omdrop_send::http::{Body, Conn, Endpoint};
+use omdrop_send::http::{Body, Conn, Endpoint, ExchangePhase};
+use omdrop_send::log::{Logger, Sink};
 use rustls::{ServerConnection, StreamOwned};
 
 struct Material {
@@ -161,5 +163,58 @@ fn a_trickling_peer_is_bounded_by_the_deadline() {
         "trickle, op 1 s, deadline 2 s",
         elapsed,
         Duration::from_secs(2),
+    );
+}
+
+#[test]
+fn failed_post_reports_phase_and_samples_tcp_info_while_open() {
+    let m = material();
+    let port = serve(&m, Peer::HalfResponse);
+    let tls = client_config(&identity(&m.cert, &m.key, None)).unwrap();
+    let ep = Endpoint::resolve("127.0.0.1", port, "lo").unwrap();
+    let mut conn = Conn::open(&ep, &tls, Some(Duration::from_millis(400)), None).unwrap();
+    let (phase, err) = conn
+        .post_phased("/Upload", &ep.host_header(), &[], Body::Bytes(b"x"))
+        .expect_err("half response must time out");
+    assert_eq!(phase, ExchangePhase::ResponseRead);
+    assert_eq!(PyErr::from_io(&err).class, "TimeoutError");
+    let info = conn.tcp_info().expect("open upload socket yields TCP_INFO");
+    assert_eq!(info.state, Some(1));
+    assert!(info.snd_mss_bytes.is_some_and(|v| v > 0), "{info:?}");
+    assert!(info.rto_us.is_some_and(|v| v > 0), "{info:?}");
+}
+
+#[test]
+fn upload_failure_preserves_original_error_and_drops_connection() {
+    let m = material();
+    let port = serve(&m, Peer::HalfResponse);
+    let tls = client_config(&identity(&m.cert, &m.key, None)).unwrap();
+    let ep = Endpoint::resolve("127.0.0.1", port, "lo").unwrap();
+    let sender = Sender {
+        tls,
+        record: None,
+        computer_name: "test".to_owned(),
+        computer_model: "Linux".to_owned(),
+        service_id: "001122334455".to_owned(),
+        iface: "lo".to_owned(),
+        verbose: false,
+        auth_tag: None,
+        should_convert: false,
+        op_timeout: Some(Duration::from_millis(400)),
+        bound_upload: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("payload.bin");
+    std::fs::write(&file, b"hello upload diagnostics").unwrap();
+    let out = Outgoing::new(&file).unwrap();
+    let log = Logger::new(Sink::Silent);
+    let mut client = Client::new(&sender, ep, &log);
+    let err = client
+        .upload(&[out])
+        .expect_err("stalled response must fail upload");
+    assert_eq!(PyErr::from_io(&err).repr, "TimeoutError('timed out')");
+    assert!(
+        client.conn.is_none(),
+        "failed upload drops its connection after sampling diagnostics"
     );
 }
