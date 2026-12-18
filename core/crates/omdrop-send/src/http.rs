@@ -455,14 +455,6 @@ impl<T: Write> Write for WriteTap<T> {
         res
     }
 
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        let res = self.inner.write_vectored(bufs);
-        if let Err(err) = &res {
-            self.record_write_error(err);
-        }
-        res
-    }
-
     fn flush(&mut self) -> io::Result<()> {
         let res = self.inner.flush();
         if let Err(err) = &res {
@@ -517,11 +509,6 @@ impl Write for Timed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.arm(false)?;
         self.sock.write(buf)
-    }
-
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        self.arm(false)?;
-        self.sock.write_vectored(bufs)
     }
 
     fn flush(&mut self) -> io::Result<()> {
