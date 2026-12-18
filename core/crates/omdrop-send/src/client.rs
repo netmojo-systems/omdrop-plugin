@@ -14,7 +14,7 @@ use plist::{Dictionary, Value};
 use rustls::ClientConfig;
 
 use crate::error::PyErr;
-use crate::http::{Body, Conn, Endpoint, ExchangePhase, Response, TcpInfo};
+use crate::http::{Body, Conn, Endpoint, ExchangePhase, Response, TcpInfo, TransportWriteError};
 use crate::icon::file_icon;
 use crate::log::Logger;
 use crate::pyfmt::{bytes_repr, list_repr};
@@ -293,7 +293,7 @@ impl<'a> Client<'a> {
             if let FailureDiag::Upload(started) = diag {
                 self.log.warning(
                     "airdrop",
-                    &format_upload_failure(UploadPhase::Connect, started.elapsed(), &e, None),
+                    &format_upload_failure(UploadPhase::Connect, started.elapsed(), &e, None, None),
                 );
             }
             return Err(e);
@@ -320,17 +320,26 @@ impl<'a> Client<'a> {
             Err((phase, e)) => {
                 // Sample TCP_INFO while the upload socket fd is still open; never mask `e`.
                 let sampled = match diag {
-                    FailureDiag::Upload(started) => {
-                        Some((UploadPhase::Exchange(phase), started, conn.tcp_info()))
-                    }
+                    FailureDiag::Upload(started) => Some((
+                        UploadPhase::Exchange(phase),
+                        started,
+                        conn.first_write_error(),
+                        conn.tcp_info(),
+                    )),
                     FailureDiag::None => None,
                 };
                 // A failed exchange leaves the connection in an unknown state.
                 self.conn = None;
-                if let Some((phase, started, info)) = sampled {
+                if let Some((phase, started, first_write, info)) = sampled {
                     self.log.warning(
                         "airdrop",
-                        &format_upload_failure(phase, started.elapsed(), &e, Some(&info)),
+                        &format_upload_failure(
+                            phase,
+                            started.elapsed(),
+                            &e,
+                            first_write,
+                            Some(&info),
+                        ),
                     );
                 }
                 return Err(e);
@@ -537,7 +546,7 @@ impl<'a> Client<'a> {
             {
                 self.log.warning(
                     "airdrop",
-                    &format_upload_failure(UploadPhase::Connect, started.elapsed(), &e, None),
+                    &format_upload_failure(UploadPhase::Connect, started.elapsed(), &e, None, None),
                 );
                 return Err(e);
             }
@@ -661,15 +670,8 @@ impl UploadPhase {
 /// Strictly observed failure surface without inferring unproven causes (e.g.
 /// `EAGAIN` may be non-blocking I/O or a timeout; `ETIMEDOUT` does not prove
 /// `TCP_USER_TIMEOUT`; `EPIPE` does not prove peer FIN/RST).
-fn classify_upload_error(err: &io::Error) -> &'static str {
-    if let Some(py) = err.get_ref().and_then(|e| e.downcast_ref::<PyErr>()) {
-        match py.class {
-            "TimeoutError" => return "deadline_timeout",
-            "RemoteDisconnected" => return "eof",
-            _ => {}
-        }
-    }
-    match (err.kind(), err.raw_os_error()) {
+fn classify_kind_errno(kind: io::ErrorKind, raw_os_error: Option<i32>) -> &'static str {
+    match (kind, raw_os_error) {
         (_, Some(libc::EAGAIN)) => "would_block",
         (_, Some(libc::ETIMEDOUT)) => "etimedout",
         (io::ErrorKind::TimedOut, None) => "timeout",
@@ -683,22 +685,47 @@ fn classify_upload_error(err: &io::Error) -> &'static str {
     }
 }
 
+fn classify_upload_error(err: &io::Error) -> &'static str {
+    if let Some(py) = err.get_ref().and_then(|e| e.downcast_ref::<PyErr>()) {
+        match py.class {
+            "TimeoutError" => return "deadline_timeout",
+            "RemoteDisconnected" => return "eof",
+            _ => {}
+        }
+    }
+    classify_kind_errno(err.kind(), err.raw_os_error())
+}
+
+fn format_errno(raw_os_error: Option<i32>) -> String {
+    match raw_os_error {
+        Some(n) => n.to_string(),
+        None => "none".to_owned(),
+    }
+}
+
 fn format_upload_failure(
     phase: UploadPhase,
     elapsed: Duration,
     err: &io::Error,
+    first_write_error: Option<TransportWriteError>,
     tcp_info: Option<&io::Result<TcpInfo>>,
 ) -> String {
     let observed = classify_upload_error(err);
-    let errno = match err.raw_os_error() {
-        Some(n) => n.to_string(),
-        None => "none".to_owned(),
-    };
-    let base = format!(
+    let errno = format_errno(err.raw_os_error());
+    let mut base = format!(
         "upload failure: phase={} elapsed={:.2}s observed={observed} errno={errno}",
         phase.as_str(),
         elapsed.as_secs_f64()
     );
+    if let Some(first) = first_write_error
+        && (first.kind != err.kind() || first.raw_os_error != err.raw_os_error())
+    {
+        let first_obs = classify_kind_errno(first.kind, first.raw_os_error);
+        let first_errno = format_errno(first.raw_os_error);
+        base.push_str(&format!(
+            " first_write_observed={first_obs} first_write_errno={first_errno}"
+        ));
+    }
     match tcp_info {
         None => format!("{base} tcp_info=none"),
         Some(Err(e)) => format!("{base} tcp_info=unavailable({e})"),
@@ -956,6 +983,7 @@ mod tests {
             UploadPhase::Exchange(ExchangePhase::RequestWrite),
             Duration::from_millis(1250),
             &err,
+            None,
             Some(&unsupported),
         );
         assert!(
@@ -968,6 +996,7 @@ mod tests {
             UploadPhase::Exchange(ExchangePhase::ResponseRead),
             Duration::from_secs(3),
             &io::Error::new(io::ErrorKind::UnexpectedEof, "eof"),
+            None,
             Some(&empty),
         );
         assert_eq!(
@@ -979,6 +1008,7 @@ mod tests {
             UploadPhase::Exchange(ExchangePhase::RequestBody),
             Duration::from_millis(500),
             &io::Error::from_raw_os_error(libc::EIO),
+            None,
             None,
         );
         assert_eq!(
@@ -997,11 +1027,44 @@ mod tests {
             UploadPhase::Exchange(ExchangePhase::RequestWrite),
             Duration::from_secs(10),
             &io::Error::from_raw_os_error(libc::ETIMEDOUT),
+            None,
             Some(&info),
         );
         assert_eq!(
             line,
             "upload failure: phase=request_write elapsed=10.00s observed=etimedout errno=110 state=CLOSE_WAIT(8) snd_mss=48B rto=1300000us bytes_acked=1024B"
+        );
+
+        // Masked first transport write error (ETIMEDOUT before follow-up EPIPE) is reported separately.
+        let masked = format_upload_failure(
+            UploadPhase::Exchange(ExchangePhase::RequestBody),
+            Duration::from_secs(21),
+            &io::Error::from_raw_os_error(libc::EPIPE),
+            Some(TransportWriteError {
+                kind: io::ErrorKind::TimedOut,
+                raw_os_error: Some(libc::ETIMEDOUT),
+            }),
+            Some(&info),
+        );
+        assert_eq!(
+            masked,
+            "upload failure: phase=request_body elapsed=21.00s observed=broken_pipe errno=32 first_write_observed=etimedout first_write_errno=110 state=CLOSE_WAIT(8) snd_mss=48B rto=1300000us bytes_acked=1024B"
+        );
+
+        // Identical first and surfaced write errors are not duplicated.
+        let matching = format_upload_failure(
+            UploadPhase::Exchange(ExchangePhase::RequestBody),
+            Duration::from_secs(5),
+            &io::Error::from_raw_os_error(libc::EPIPE),
+            Some(TransportWriteError {
+                kind: io::ErrorKind::BrokenPipe,
+                raw_os_error: Some(libc::EPIPE),
+            }),
+            Some(&empty),
+        );
+        assert_eq!(
+            matching,
+            "upload failure: phase=request_body elapsed=5.00s observed=broken_pipe errno=32 tcp_info=empty"
         );
     }
 }

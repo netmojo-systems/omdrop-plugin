@@ -398,10 +398,84 @@ impl Endpoint {
     }
 }
 
+/// First non-transient write error observed on the transport below TLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportWriteError {
+    pub kind: io::ErrorKind,
+    pub raw_os_error: Option<i32>,
+}
+
+/// Records the first fatal transport write error before `rustls::Stream::write`
+/// can discard it and surface a follow-up `EPIPE`.
+#[derive(Debug)]
+struct WriteTap<T> {
+    inner: T,
+    first_write_error: Option<TransportWriteError>,
+}
+
+impl<T> WriteTap<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            first_write_error: None,
+        }
+    }
+
+    fn record_write_error(&mut self, err: &io::Error) {
+        if self.first_write_error.is_none()
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            )
+        {
+            self.first_write_error = Some(TransportWriteError {
+                kind: err.kind(),
+                raw_os_error: err.raw_os_error(),
+            });
+        }
+    }
+
+    fn first_write_error(&self) -> Option<TransportWriteError> {
+        self.first_write_error
+    }
+}
+
+impl<T: Read> Read for WriteTap<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<T: Write> Write for WriteTap<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let res = self.inner.write(buf);
+        if let Err(err) = &res {
+            self.record_write_error(err);
+        }
+        res
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let res = self.inner.write_vectored(bufs);
+        if let Err(err) = &res {
+            self.record_write_error(err);
+        }
+        res
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let res = self.inner.flush();
+        if let Err(err) = &res {
+            self.record_write_error(err);
+        }
+        res
+    }
+}
+
 /// The socket under TLS, with per-operation timeouts capped by a deadline.
 #[derive(Debug)]
 struct Timed {
-    sock: TcpStream,
+    sock: WriteTap<TcpStream>,
     op: Option<Duration>,
     deadline: Option<Instant>,
 }
@@ -419,16 +493,16 @@ impl Timed {
         }
         let t = Some(self.op.map_or(left, |op| op.min(left)));
         if read {
-            self.sock.set_read_timeout(t)
+            self.sock.inner.set_read_timeout(t)
         } else {
-            self.sock.set_write_timeout(t)
+            self.sock.inner.set_write_timeout(t)
         }
     }
 
     fn set_op(&mut self, op: Option<Duration>) -> io::Result<()> {
         self.op = op;
-        self.sock.set_read_timeout(op)?;
-        self.sock.set_write_timeout(op)
+        self.sock.inner.set_read_timeout(op)?;
+        self.sock.inner.set_write_timeout(op)
     }
 }
 
@@ -443,6 +517,11 @@ impl Write for Timed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.arm(false)?;
         self.sock.write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.arm(false)?;
+        self.sock.write_vectored(bufs)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -503,7 +582,7 @@ impl Conn {
         // loopback: /Discover 0.09 s with Nagle, 0.04 s without).
         sock.set_nodelay(true)?;
         let mut timed = Timed {
-            sock,
+            sock: WriteTap::new(sock),
             op: None,
             deadline,
         };
@@ -530,12 +609,17 @@ impl Conn {
 
     /// Bound this connection's retransmissions for the Upload (#79).
     pub fn bound_upload_retransmits(&self) -> io::Result<UploadTcp> {
-        bound_upload_retransmits(&self.stream.sock.sock)
+        bound_upload_retransmits(&self.stream.sock.sock.inner)
     }
 
     /// Sample Linux `TCP_INFO` from the still-open underlying TCP socket.
     pub fn tcp_info(&self) -> io::Result<TcpInfo> {
-        TcpInfo::from_socket(&self.stream.sock.sock)
+        TcpInfo::from_socket(&self.stream.sock.sock.inner)
+    }
+
+    /// First non-transient write error observed below TLS, if any.
+    pub fn first_write_error(&self) -> Option<TransportWriteError> {
+        self.stream.sock.sock.first_write_error()
     }
 
     /// POST and read the whole answer.
@@ -1076,5 +1160,215 @@ mod tests {
         assert_eq!(info.state, Some(1));
         assert!(info.snd_mss_bytes.is_some_and(|m| m > 0), "{info:?}");
         assert!(info.rto_us.is_some_and(|r| r > 0), "{info:?}");
+    }
+
+    enum WriteStep {
+        Partial(usize),
+        Error(io::Error),
+    }
+
+    /// In-memory TLS transport: completes a real handshake, then replays
+    /// scripted write outcomes (partial writes or errors) without sockets.
+    struct ScriptedTransport {
+        server: rustls::ServerConnection,
+        from_server: std::collections::VecDeque<u8>,
+        to_server: Vec<u8>,
+        script: std::collections::VecDeque<WriteStep>,
+        armed: bool,
+    }
+
+    impl ScriptedTransport {
+        fn new(server: rustls::ServerConnection, script: Vec<WriteStep>) -> Self {
+            Self {
+                server,
+                from_server: std::collections::VecDeque::new(),
+                to_server: Vec::new(),
+                script: script.into(),
+                armed: false,
+            }
+        }
+
+        fn drain_server(&mut self) {
+            let mut out = Vec::new();
+            while self.server.wants_write() {
+                self.server.write_tls(&mut out).unwrap();
+            }
+            self.from_server.extend(out);
+        }
+    }
+
+    impl Read for ScriptedTransport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.drain_server();
+            let n = buf.len().min(self.from_server.len());
+            for dst in &mut buf[..n] {
+                *dst = self.from_server.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for ScriptedTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.armed {
+                let mut cursor = io::Cursor::new(buf);
+                while (cursor.position() as usize) < buf.len() {
+                    self.server.read_tls(&mut cursor).unwrap();
+                    self.server.process_new_packets().unwrap();
+                }
+                self.drain_server();
+                return Ok(buf.len());
+            }
+            if let Some(step) = self.script.pop_front() {
+                return match step {
+                    WriteStep::Partial(max) => {
+                        let n = max.min(buf.len());
+                        self.to_server.extend_from_slice(&buf[..n]);
+                        Ok(n)
+                    }
+                    WriteStep::Error(err) => Err(err),
+                };
+            }
+            self.to_server.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn handshaked_tls_tap(
+        script: Vec<WriteStep>,
+    ) -> StreamOwned<ClientConnection, WriteTap<ScriptedTransport>> {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("test.pem");
+        let key_path = dir.path().join("test.key");
+        let ok = std::process::Command::new("openssl")
+            .args([
+                "req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1", "-subj", "/CN=test",
+                "-keyout",
+            ])
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .output()
+            .expect("openssl")
+            .status
+            .success();
+        assert!(ok, "openssl req failed");
+        let identity = omdrop_identity::Identity {
+            source: omdrop_identity::Source::Disk,
+            certificate_pem: std::fs::read(&cert_path).unwrap(),
+            key_pem: zeroize::Zeroizing::new(std::fs::read(&key_path).unwrap()),
+            record: None,
+            warnings: Vec::new(),
+        };
+        let srv_cfg =
+            omdrop_proto::tls::server_config(&identity, omdrop_proto::tls::ClientAuth::None)
+                .unwrap();
+        let cli_cfg = omdrop_proto::tls::client_config(&identity).unwrap();
+        let server = rustls::ServerConnection::new(srv_cfg).unwrap();
+        let name = ServerName::IpAddress(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into());
+        let client = ClientConnection::new(cli_cfg, name).unwrap();
+        let mut stream = StreamOwned::new(
+            client,
+            WriteTap::new(ScriptedTransport::new(server, script)),
+        );
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+        }
+        stream.sock.inner.armed = true;
+        stream
+    }
+
+    #[test]
+    fn write_tap_records_etimedout_masked_by_rustls_epipe() {
+        let mut stream = handshaked_tls_tap(vec![
+            WriteStep::Partial(16),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EPIPE)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EPIPE)),
+        ]);
+        // First write consumes plaintext while rustls discards ETIMEDOUT from its flush.
+        assert_eq!(stream.write(b"first upload chunk").unwrap(), 18);
+        let surfaced = stream.write(b"second upload chunk").unwrap_err();
+        assert_eq!(surfaced.raw_os_error(), Some(libc::EPIPE));
+        assert_eq!(
+            stream.sock.first_write_error(),
+            Some(TransportWriteError {
+                kind: io::ErrorKind::TimedOut,
+                raw_os_error: Some(libc::ETIMEDOUT),
+            })
+        );
+    }
+
+    #[test]
+    fn write_tap_records_econnreset_masked_by_rustls_epipe() {
+        let mut stream = handshaked_tls_tap(vec![
+            WriteStep::Error(io::Error::from_raw_os_error(libc::ECONNRESET)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EPIPE)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EPIPE)),
+        ]);
+        assert_eq!(stream.write(b"first upload chunk").unwrap(), 18);
+        let surfaced = stream.write(b"second upload chunk").unwrap_err();
+        assert_eq!(surfaced.raw_os_error(), Some(libc::EPIPE));
+        assert_eq!(
+            stream.sock.first_write_error(),
+            Some(TransportWriteError {
+                kind: io::ErrorKind::ConnectionReset,
+                raw_os_error: Some(libc::ECONNRESET),
+            })
+        );
+    }
+
+    #[test]
+    fn write_tap_ignores_transient_interrupted_and_would_block_before_success() {
+        let mut stream = handshaked_tls_tap(vec![
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EINTR)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EAGAIN)),
+            WriteStep::Partial(7),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EINTR)),
+            WriteStep::Partial(11),
+        ]);
+        let payload = b"0123456789abcdef-transient-recovery";
+        stream.write_all(payload).unwrap();
+        loop {
+            match stream.flush() {
+                Ok(()) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => panic!("unexpected flush error: {e}"),
+            }
+        }
+        assert!(
+            stream.sock.inner.script.is_empty(),
+            "all scripted steps ran"
+        );
+        assert_eq!(stream.sock.first_write_error(), None);
+
+        let transport = &mut stream.sock.inner;
+        let mut cursor = io::Cursor::new(&transport.to_server);
+        let mut received = Vec::new();
+        while (cursor.position() as usize) < transport.to_server.len() {
+            transport.server.read_tls(&mut cursor).unwrap();
+            transport.server.process_new_packets().unwrap();
+            let mut buf = [0u8; 64];
+            loop {
+                match transport.server.reader().read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected server read error: {e}"),
+                }
+            }
+        }
+        assert_eq!(received, payload);
     }
 }
