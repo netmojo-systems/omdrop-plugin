@@ -46,6 +46,8 @@ const TCP_INFO_PREFIX_LEN: usize = 216;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExchangePhase {
     RequestWrite,
+    /// Streaming body producer failed (mixes local source I/O, framing, and socket writes).
+    RequestBody,
     ResponseRead,
 }
 
@@ -53,6 +55,7 @@ impl ExchangePhase {
     pub fn as_str(self) -> &'static str {
         match self {
             ExchangePhase::RequestWrite => "request_write",
+            ExchangePhase::RequestBody => "request_body",
             ExchangePhase::ResponseRead => "response_read",
         }
     }
@@ -582,7 +585,7 @@ impl Conn {
                     inner: &mut self.stream,
                     buf: Vec::with_capacity(CHUNK_BYTES),
                 };
-                produce(&mut chunked).map_err(|e| (ExchangePhase::RequestWrite, e))?;
+                produce(&mut chunked).map_err(|e| (ExchangePhase::RequestBody, e))?;
                 chunked
                     .finish()
                     .map_err(|e| (ExchangePhase::RequestWrite, e))?;

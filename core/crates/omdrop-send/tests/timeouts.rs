@@ -185,6 +185,30 @@ fn failed_post_reports_phase_and_samples_tcp_info_while_open() {
 }
 
 #[test]
+fn failed_stream_producer_reports_request_body_phase() {
+    let m = material();
+    let port = serve(&m, Peer::HalfResponse);
+    let tls = client_config(&identity(&m.cert, &m.key, None)).unwrap();
+    let ep = Endpoint::resolve("127.0.0.1", port, "lo").unwrap();
+    let mut conn = Conn::open(&ep, &tls, Some(Duration::from_millis(400)), None).unwrap();
+    let mut produce = |_w: &mut dyn std::io::Write| -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    };
+    let (phase, err) = conn
+        .post_phased(
+            "/Upload",
+            &ep.host_header(),
+            &[],
+            Body::Stream(&mut produce),
+        )
+        .expect_err("body producer error must fail post_phased");
+    assert_eq!(phase, ExchangePhase::RequestBody);
+    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    let info = conn.tcp_info().expect("open upload socket yields TCP_INFO");
+    assert_eq!(info.state, Some(1));
+}
+
+#[test]
 fn upload_failure_preserves_original_error_and_drops_connection() {
     let m = material();
     let port = serve(&m, Peer::HalfResponse);

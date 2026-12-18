@@ -2,7 +2,6 @@
 //! TLS connection that is opened on first use and kept until someone replaces
 //! it (airdrop-send.py's `AirDropClient`).
 
-use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -291,7 +290,7 @@ impl<'a> Client<'a> {
         if self.conn.as_ref().is_none_or(|c| c.closed)
             && let Err(e) = self.reconnect()
         {
-            if let FailureDiag::Upload { started, .. } = diag {
+            if let FailureDiag::Upload(started) = diag {
                 self.log.warning(
                     "airdrop",
                     &format_upload_failure(UploadPhase::Connect, started.elapsed(), &e, None),
@@ -321,17 +320,8 @@ impl<'a> Client<'a> {
             Err((phase, e)) => {
                 // Sample TCP_INFO while the upload socket fd is still open; never mask `e`.
                 let sampled = match diag {
-                    FailureDiag::Upload {
-                        started,
-                        local_read_failed,
-                    } => {
-                        let phase =
-                            if phase == ExchangePhase::RequestWrite && local_read_failed.get() {
-                                UploadPhase::LocalRead
-                            } else {
-                                UploadPhase::Exchange(phase)
-                            };
-                        Some((phase, started, conn.tcp_info()))
+                    FailureDiag::Upload(started) => {
+                        Some((UploadPhase::Exchange(phase), started, conn.tcp_info()))
                     }
                     FailureDiag::None => None,
                 };
@@ -570,7 +560,6 @@ impl<'a> Client<'a> {
         let mut cpio_bytes = 0u64;
         let mut dvzip_bytes = 0u64;
         let mut kept: Option<Vec<u8>> = (mode == debugdump::Mode::Sensitive).then(Vec::new);
-        let local_read_failed = Cell::new(false);
         let log = self.log;
         let mut produce = |w: &mut dyn Write| -> io::Result<()> {
             let wire = Counting {
@@ -588,21 +577,11 @@ impl<'a> Client<'a> {
             let mut meter = Meter::new(log, total);
             for f in files {
                 let mut data = &f.file;
-                if let Err(e) = data.seek(SeekFrom::Start(0)) {
-                    local_read_failed.set(true);
-                    return Err(e);
-                }
-                let meta = match f.file.metadata() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        local_read_failed.set(true);
-                        return Err(e);
-                    }
-                };
+                data.seek(SeekFrom::Start(0))?;
+                let meta = f.file.metadata()?;
                 let mut metered = Metered {
                     inner: data,
                     meter: &mut meter,
-                    failed: &local_read_failed,
                 };
                 cpio.append_file(&f.name, &meta, &mut metered)?;
             }
@@ -624,10 +603,7 @@ impl<'a> Client<'a> {
             "/Upload",
             Body::Stream(&mut produce),
             &headers,
-            FailureDiag::Upload {
-                started,
-                local_read_failed: &local_read_failed,
-            },
+            FailureDiag::Upload(started),
         );
         // The request dump, as Python wrote it: the body itself only when
         // sensitive dumps were asked for, otherwise its size.
@@ -662,18 +638,14 @@ impl<'a> Client<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum FailureDiag<'a> {
+enum FailureDiag {
     None,
-    Upload {
-        started: Instant,
-        local_read_failed: &'a Cell<bool>,
-    },
+    Upload(Instant),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UploadPhase {
     Connect,
-    LocalRead,
     Exchange(ExchangePhase),
 }
 
@@ -681,7 +653,6 @@ impl UploadPhase {
     fn as_str(self) -> &'static str {
         match self {
             UploadPhase::Connect => "connect",
-            UploadPhase::LocalRead => "local_read",
             UploadPhase::Exchange(phase) => phase.as_str(),
         }
     }
@@ -794,18 +765,14 @@ impl<'l> Meter<'l> {
 }
 
 /// A file read into the archive, counted as it goes.
-struct Metered<'m, 'l, 'f, R: Read> {
+struct Metered<'m, 'l, R: Read> {
     inner: R,
     meter: &'m mut Meter<'l>,
-    failed: &'f Cell<bool>,
 }
 
-impl<R: Read> Read for Metered<'_, '_, '_, R> {
+impl<R: Read> Read for Metered<'_, '_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self
-            .inner
-            .read(buf)
-            .inspect_err(|_| self.failed.set(true))?;
+        let n = self.inner.read(buf)?;
         self.meter.add(n as u64);
         Ok(n)
     }
@@ -987,14 +954,14 @@ mod tests {
         );
 
         let line = format_upload_failure(
-            UploadPhase::LocalRead,
+            UploadPhase::Exchange(ExchangePhase::RequestBody),
             Duration::from_millis(500),
             &io::Error::from_raw_os_error(libc::EIO),
             None,
         );
         assert_eq!(
             line,
-            "upload failure: phase=local_read elapsed=0.50s observed=unknown errno=5 tcp_info=none"
+            "upload failure: phase=request_body elapsed=0.50s observed=unknown errno=5 tcp_info=none"
         );
 
         let info = Ok(TcpInfo {
