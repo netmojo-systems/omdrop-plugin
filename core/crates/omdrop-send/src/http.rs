@@ -10,6 +10,7 @@
 //! optional absolute deadline caps the whole exchange as well (send-to-peer's
 //! name lookups, which Python bounded with a subprocess timeout).
 
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
 use std::os::fd::AsRawFd;
@@ -37,6 +38,194 @@ const UPLOAD_RTO_MAX_MS: libc::c_int = 1300;
 const UPLOAD_USER_TIMEOUT_MS: libc::c_int = 120_000;
 /// From linux/tcp.h (Linux 6.15); libc does not define it yet.
 const TCP_RTO_MAX_MS: libc::c_int = 44;
+
+/// Prefix of Linux `struct tcp_info` through `tcpi_bytes_retrans` (offset 208 + 8).
+const TCP_INFO_PREFIX_LEN: usize = 216;
+
+/// Which phase of an HTTP/1.1 exchange failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExchangePhase {
+    RequestWrite,
+    /// Streaming body producer failed (mixes local source I/O, framing, and socket writes).
+    RequestBody,
+    ResponseRead,
+}
+
+impl ExchangePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExchangePhase::RequestWrite => "request_write",
+            ExchangePhase::RequestBody => "request_body",
+            ExchangePhase::ResponseRead => "response_read",
+        }
+    }
+}
+
+/// Best-effort snapshot of Linux `TCP_INFO`, with every field guarded by the
+/// kernel's returned `optlen`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TcpInfo {
+    pub state: Option<u8>,
+    pub ca_state: Option<u8>,
+    pub retransmits: Option<u8>,
+    pub backoff: Option<u8>,
+    pub rto_us: Option<u32>,
+    pub snd_mss_bytes: Option<u32>,
+    pub unacked_segs: Option<u32>,
+    pub sacked_segs: Option<u32>,
+    pub lost_segs: Option<u32>,
+    pub rtt_us: Option<u32>,
+    pub snd_cwnd_segs: Option<u32>,
+    pub total_retrans_segs: Option<u32>,
+    pub bytes_acked: Option<u64>,
+    pub bytes_sent: Option<u64>,
+    pub bytes_retrans: Option<u64>,
+}
+
+fn read_u8(buf: &[u8], off: usize) -> Option<u8> {
+    buf.get(off).copied()
+}
+
+fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let raw: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_ne_bytes(raw))
+}
+
+fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
+    let raw: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
+    Some(u64::from_ne_bytes(raw))
+}
+
+fn tcp_state_name(state: u8) -> &'static str {
+    match state {
+        1 => "ESTABLISHED",
+        2 => "SYN_SENT",
+        3 => "SYN_RECV",
+        4 => "FIN_WAIT1",
+        5 => "FIN_WAIT2",
+        6 => "TIME_WAIT",
+        7 => "CLOSE",
+        8 => "CLOSE_WAIT",
+        9 => "LAST_ACK",
+        10 => "LISTEN",
+        11 => "CLOSING",
+        12 => "NEW_SYN_RECV",
+        _ => "UNKNOWN",
+    }
+}
+
+fn tcp_ca_state_name(state: u8) -> &'static str {
+    match state {
+        0 => "open",
+        1 => "disorder",
+        2 => "cwr",
+        3 => "recovery",
+        4 => "loss",
+        _ => "unknown",
+    }
+}
+
+impl TcpInfo {
+    /// Decode fields whose full byte range fits inside `bytes` (offsets match
+    /// Linux `uapi/linux/tcp.h`, which appends fields monotonically).
+    pub fn parse(bytes: &[u8]) -> TcpInfo {
+        TcpInfo {
+            state: read_u8(bytes, 0),
+            ca_state: read_u8(bytes, 1),
+            retransmits: read_u8(bytes, 2),
+            backoff: read_u8(bytes, 4),
+            rto_us: read_u32(bytes, 8),
+            snd_mss_bytes: read_u32(bytes, 16),
+            unacked_segs: read_u32(bytes, 24),
+            sacked_segs: read_u32(bytes, 28),
+            lost_segs: read_u32(bytes, 32),
+            rtt_us: read_u32(bytes, 68),
+            snd_cwnd_segs: read_u32(bytes, 80),
+            total_retrans_segs: read_u32(bytes, 100),
+            bytes_acked: read_u64(bytes, 120),
+            bytes_sent: read_u64(bytes, 200),
+            bytes_retrans: read_u64(bytes, 208),
+        }
+    }
+
+    /// Sample `TCP_INFO` from a live socket.
+    pub fn from_socket(sock: &TcpStream) -> io::Result<TcpInfo> {
+        let mut buf = [0u8; TCP_INFO_PREFIX_LEN];
+        let mut len = buf.len() as libc::socklen_t;
+        // SAFETY: `sock` is an open TCP socket; `buf` and `len` are valid for writes up to `len`.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let got = (len as usize).min(buf.len());
+        Ok(TcpInfo::parse(&buf[..got]))
+    }
+
+    /// Format populated fields with explicit units; empty if `optlen` was 0.
+    pub fn format_fields(&self) -> String {
+        let mut out = String::new();
+        let mut push = |f: std::fmt::Arguments<'_>| {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = out.write_fmt(f);
+        };
+        if let Some(v) = self.state {
+            push(format_args!("state={}({v})", tcp_state_name(v)));
+        }
+        if let Some(v) = self.ca_state {
+            push(format_args!("ca_state={}({v})", tcp_ca_state_name(v)));
+        }
+        if let Some(v) = self.snd_mss_bytes {
+            push(format_args!("snd_mss={v}B"));
+        }
+        if let Some(v) = self.rto_us {
+            push(format_args!("rto={v}us"));
+        }
+        if let Some(v) = self.rtt_us {
+            push(format_args!("rtt={v}us"));
+        }
+        if let Some(v) = self.backoff {
+            push(format_args!("backoff={v}"));
+        }
+        if let Some(v) = self.retransmits {
+            push(format_args!("retransmits={v}"));
+        }
+        if let Some(v) = self.snd_cwnd_segs {
+            push(format_args!("snd_cwnd={v}segs"));
+        }
+        if let Some(v) = self.unacked_segs {
+            push(format_args!("unacked={v}segs"));
+        }
+        if let Some(v) = self.sacked_segs {
+            push(format_args!("sacked={v}segs"));
+        }
+        if let Some(v) = self.lost_segs {
+            push(format_args!("lost={v}segs"));
+        }
+        if let Some(v) = self.total_retrans_segs {
+            push(format_args!("total_retrans={v}segs"));
+        }
+        if let Some(v) = self.bytes_acked {
+            push(format_args!("bytes_acked={v}B"));
+        }
+        if let Some(v) = self.bytes_sent {
+            push(format_args!("bytes_sent={v}B"));
+        }
+        if let Some(v) = self.bytes_retrans {
+            push(format_args!("bytes_retrans={v}B"));
+        }
+        out
+    }
+}
 
 /// IPPROTO_TCP integer options, so the cap's rollback can be tested without a kernel.
 trait TcpOpts {
@@ -209,10 +398,76 @@ impl Endpoint {
     }
 }
 
+/// First non-transient write error observed on the transport below TLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportWriteError {
+    pub kind: io::ErrorKind,
+    pub raw_os_error: Option<i32>,
+}
+
+/// Records the first fatal transport write error before `rustls::Stream::write`
+/// can discard it and surface a follow-up `EPIPE`.
+#[derive(Debug)]
+struct WriteTap<T> {
+    inner: T,
+    first_write_error: Option<TransportWriteError>,
+}
+
+impl<T> WriteTap<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            first_write_error: None,
+        }
+    }
+
+    fn record_write_error(&mut self, err: &io::Error) {
+        if self.first_write_error.is_none()
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            )
+        {
+            self.first_write_error = Some(TransportWriteError {
+                kind: err.kind(),
+                raw_os_error: err.raw_os_error(),
+            });
+        }
+    }
+
+    fn first_write_error(&self) -> Option<TransportWriteError> {
+        self.first_write_error
+    }
+}
+
+impl<T: Read> Read for WriteTap<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<T: Write> Write for WriteTap<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let res = self.inner.write(buf);
+        if let Err(err) = &res {
+            self.record_write_error(err);
+        }
+        res
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let res = self.inner.flush();
+        if let Err(err) = &res {
+            self.record_write_error(err);
+        }
+        res
+    }
+}
+
 /// The socket under TLS, with per-operation timeouts capped by a deadline.
 #[derive(Debug)]
 struct Timed {
-    sock: TcpStream,
+    sock: WriteTap<TcpStream>,
     op: Option<Duration>,
     deadline: Option<Instant>,
 }
@@ -230,16 +485,16 @@ impl Timed {
         }
         let t = Some(self.op.map_or(left, |op| op.min(left)));
         if read {
-            self.sock.set_read_timeout(t)
+            self.sock.inner.set_read_timeout(t)
         } else {
-            self.sock.set_write_timeout(t)
+            self.sock.inner.set_write_timeout(t)
         }
     }
 
     fn set_op(&mut self, op: Option<Duration>) -> io::Result<()> {
         self.op = op;
-        self.sock.set_read_timeout(op)?;
-        self.sock.set_write_timeout(op)
+        self.sock.inner.set_read_timeout(op)?;
+        self.sock.inner.set_write_timeout(op)
     }
 }
 
@@ -314,7 +569,7 @@ impl Conn {
         // loopback: /Discover 0.09 s with Nagle, 0.04 s without).
         sock.set_nodelay(true)?;
         let mut timed = Timed {
-            sock,
+            sock: WriteTap::new(sock),
             op: None,
             deadline,
         };
@@ -341,7 +596,17 @@ impl Conn {
 
     /// Bound this connection's retransmissions for the Upload (#79).
     pub fn bound_upload_retransmits(&self) -> io::Result<UploadTcp> {
-        bound_upload_retransmits(&self.stream.sock.sock)
+        bound_upload_retransmits(&self.stream.sock.sock.inner)
+    }
+
+    /// Sample Linux `TCP_INFO` from the still-open underlying TCP socket.
+    pub fn tcp_info(&self) -> io::Result<TcpInfo> {
+        TcpInfo::from_socket(&self.stream.sock.sock.inner)
+    }
+
+    /// First non-transient write error observed below TLS, if any.
+    pub fn first_write_error(&self) -> Option<TransportWriteError> {
+        self.stream.sock.sock.first_write_error()
     }
 
     /// POST and read the whole answer.
@@ -352,6 +617,18 @@ impl Conn {
         headers: &[(&str, String)],
         body: Body<'_>,
     ) -> io::Result<Response> {
+        self.post_phased(path, host_header, headers, body)
+            .map_err(|(_, e)| e)
+    }
+
+    /// POST and read the whole answer, naming which phase failed.
+    pub fn post_phased(
+        &mut self,
+        path: &str,
+        host_header: &str,
+        headers: &[(&str, String)],
+        body: Body<'_>,
+    ) -> Result<Response, (ExchangePhase, io::Error)> {
         // http.client's order: request line, Host, the framing header, then
         // the caller's headers.
         let mut head = format!("POST {path} HTTP/1.1\r\nHost: {host_header}\r\n");
@@ -367,20 +644,29 @@ impl Conn {
             Body::Bytes(b) => {
                 let mut all = head.into_bytes();
                 all.extend_from_slice(b);
-                self.stream.write_all(&all)?;
+                self.stream
+                    .write_all(&all)
+                    .map_err(|e| (ExchangePhase::RequestWrite, e))?;
             }
             Body::Stream(produce) => {
-                self.stream.write_all(head.as_bytes())?;
+                self.stream
+                    .write_all(head.as_bytes())
+                    .map_err(|e| (ExchangePhase::RequestWrite, e))?;
                 let mut chunked = Chunked {
                     inner: &mut self.stream,
                     buf: Vec::with_capacity(CHUNK_BYTES),
                 };
-                produce(&mut chunked)?;
-                chunked.finish()?;
+                produce(&mut chunked).map_err(|e| (ExchangePhase::RequestBody, e))?;
+                chunked
+                    .finish()
+                    .map_err(|e| (ExchangePhase::RequestWrite, e))?;
             }
         }
-        self.stream.flush()?;
+        self.stream
+            .flush()
+            .map_err(|e| (ExchangePhase::RequestWrite, e))?;
         self.read_response()
+            .map_err(|e| (ExchangePhase::ResponseRead, e))
     }
 
     fn fill(&mut self) -> io::Result<usize> {
@@ -490,17 +776,15 @@ impl Conn {
             if n == 0 {
                 self.closed = true;
                 return Err(if had == 0 {
-                    PyErr::new(
+                    eof_pyerr(
                         "RemoteDisconnected",
                         "Remote end closed connection without response",
                     )
-                    .into_io()
                 } else {
-                    PyErr::new(
+                    eof_pyerr(
                         "IncompleteRead",
                         "connection closed inside the response head",
                     )
-                    .into_io()
                 });
             }
         }
@@ -510,15 +794,14 @@ impl Conn {
         while self.rbuf.len() < n {
             if self.fill_or_eof()? == 0 {
                 self.closed = true;
-                return Err(PyErr::new(
+                return Err(eof_pyerr(
                     "IncompleteRead",
                     &format!(
                         "{} bytes read, {} more expected",
                         self.rbuf.len(),
                         n - self.rbuf.len()
                     ),
-                )
-                .into_io());
+                ));
             }
         }
         Ok(self.rbuf.drain(..n).collect())
@@ -535,11 +818,10 @@ impl Conn {
             }
             if self.fill_or_eof()? == 0 {
                 self.closed = true;
-                return Err(PyErr::new(
+                return Err(eof_pyerr(
                     "IncompleteRead",
                     "connection closed inside a chunked body",
-                )
-                .into_io());
+                ));
             }
         }
     }
@@ -595,6 +877,13 @@ enum Framing {
 
 fn bad_status(why: &str) -> io::Error {
     PyErr::new("BadStatusLine", why).into_io()
+}
+
+/// Tag genuine EOF HTTP errors with `ErrorKind::UnexpectedEof` while preserving
+/// their exact `PyErr` class/repr, distinguishing early close from malformed
+/// chunk framing that also uses `IncompleteRead`.
+fn eof_pyerr(class: &'static str, message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, PyErr::new(class, message))
 }
 
 /// HTTP/1.1 chunked transfer coding over a writer.
@@ -788,5 +1077,285 @@ mod tests {
         };
         assert!(bound_upload_retransmits(&f).is_err());
         assert_eq!(f.now().0, 1300, "the cap was mutated and left set");
+    }
+
+    #[test]
+    fn tcp_info_parse_guards_every_field_by_returned_length() {
+        assert_eq!(TcpInfo::parse(&[]), TcpInfo::default());
+        assert_eq!(TcpInfo::parse(&[]).format_fields(), "");
+
+        let mut raw = [0u8; TCP_INFO_PREFIX_LEN];
+        raw[0] = 8; // CLOSE_WAIT
+        raw[1] = 4; // loss
+        raw[2] = 3; // retransmits
+        raw[4] = 2; // backoff
+        raw[8..12].copy_from_slice(&1_300_000u32.to_ne_bytes());
+        raw[16..20].copy_from_slice(&48u32.to_ne_bytes());
+        raw[24..28].copy_from_slice(&347u32.to_ne_bytes());
+        raw[28..32].copy_from_slice(&308u32.to_ne_bytes());
+        raw[32..36].copy_from_slice(&39u32.to_ne_bytes());
+        raw[68..72].copy_from_slice(&82_393u32.to_ne_bytes());
+        raw[80..84].copy_from_slice(&1u32.to_ne_bytes());
+        raw[100..104].copy_from_slice(&197_557u32.to_ne_bytes());
+        raw[120..128].copy_from_slice(&302_197_252u64.to_ne_bytes());
+        raw[200..208].copy_from_slice(&419_079_058u64.to_ne_bytes());
+        raw[208..216].copy_from_slice(&116_865_151u64.to_ne_bytes());
+
+        // Truncated right before `tcpi_snd_mss` completes (offset 16..20).
+        let short = TcpInfo::parse(&raw[..19]);
+        assert_eq!(short.state, Some(8));
+        assert_eq!(short.rto_us, Some(1_300_000));
+        assert_eq!(short.snd_mss_bytes, None);
+        assert_eq!(short.bytes_acked, None);
+
+        // Older kernel layout ending at `tcpi_total_retrans` (104 bytes).
+        let legacy = TcpInfo::parse(&raw[..104]);
+        assert_eq!(legacy.total_retrans_segs, Some(197_557));
+        assert_eq!(legacy.bytes_acked, None);
+        assert_eq!(legacy.bytes_retrans, None);
+
+        // Truncated 1 byte before `tcpi_bytes_retrans` completes.
+        let almost = TcpInfo::parse(&raw[..215]);
+        assert_eq!(almost.bytes_sent, Some(419_079_058));
+        assert_eq!(almost.bytes_retrans, None);
+
+        let full = TcpInfo::parse(&raw);
+        let text = full.format_fields();
+        assert!(text.contains("state=CLOSE_WAIT(8)"), "{text}");
+        assert!(text.contains("ca_state=loss(4)"), "{text}");
+        assert!(text.contains("snd_mss=48B"), "{text}");
+        assert!(text.contains("rto=1300000us"), "{text}");
+        assert!(text.contains("rtt=82393us"), "{text}");
+        assert!(text.contains("backoff=2"), "{text}");
+        assert!(text.contains("retransmits=3"), "{text}");
+        assert!(text.contains("snd_cwnd=1segs"), "{text}");
+        assert!(text.contains("unacked=347segs"), "{text}");
+        assert!(text.contains("sacked=308segs"), "{text}");
+        assert!(text.contains("lost=39segs"), "{text}");
+        assert!(text.contains("total_retrans=197557segs"), "{text}");
+        assert!(text.contains("bytes_acked=302197252B"), "{text}");
+        assert!(text.contains("bytes_sent=419079058B"), "{text}");
+        assert!(text.contains("bytes_retrans=116865151B"), "{text}");
+    }
+
+    #[test]
+    fn tcp_info_reads_a_live_loopback_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap();
+        let info = TcpInfo::from_socket(&sock).unwrap();
+        assert_eq!(info.state, Some(1));
+        assert!(info.snd_mss_bytes.is_some_and(|m| m > 0), "{info:?}");
+        assert!(info.rto_us.is_some_and(|r| r > 0), "{info:?}");
+    }
+
+    enum WriteStep {
+        Partial(usize),
+        Error(io::Error),
+    }
+
+    /// In-memory TLS transport: completes a real handshake, then replays
+    /// scripted write outcomes (partial writes or errors) without sockets.
+    struct ScriptedTransport {
+        server: rustls::ServerConnection,
+        from_server: std::collections::VecDeque<u8>,
+        to_server: Vec<u8>,
+        script: std::collections::VecDeque<WriteStep>,
+        armed: bool,
+    }
+
+    impl ScriptedTransport {
+        fn new(server: rustls::ServerConnection, script: Vec<WriteStep>) -> Self {
+            Self {
+                server,
+                from_server: std::collections::VecDeque::new(),
+                to_server: Vec::new(),
+                script: script.into(),
+                armed: false,
+            }
+        }
+
+        fn drain_server(&mut self) {
+            let mut out = Vec::new();
+            while self.server.wants_write() {
+                self.server.write_tls(&mut out).unwrap();
+            }
+            self.from_server.extend(out);
+        }
+    }
+
+    impl Read for ScriptedTransport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.drain_server();
+            let n = buf.len().min(self.from_server.len());
+            for dst in &mut buf[..n] {
+                *dst = self.from_server.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for ScriptedTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.armed {
+                let mut cursor = io::Cursor::new(buf);
+                while (cursor.position() as usize) < buf.len() {
+                    self.server.read_tls(&mut cursor).unwrap();
+                    self.server.process_new_packets().unwrap();
+                }
+                self.drain_server();
+                return Ok(buf.len());
+            }
+            if let Some(step) = self.script.pop_front() {
+                return match step {
+                    WriteStep::Partial(max) => {
+                        let n = max.min(buf.len());
+                        self.to_server.extend_from_slice(&buf[..n]);
+                        Ok(n)
+                    }
+                    WriteStep::Error(err) => Err(err),
+                };
+            }
+            self.to_server.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn handshaked_tls_tap(
+        script: Vec<WriteStep>,
+    ) -> StreamOwned<ClientConnection, WriteTap<ScriptedTransport>> {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("test.pem");
+        let key_path = dir.path().join("test.key");
+        let ok = std::process::Command::new("openssl")
+            .args([
+                "req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1", "-subj", "/CN=test",
+                "-keyout",
+            ])
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .output()
+            .expect("openssl")
+            .status
+            .success();
+        assert!(ok, "openssl req failed");
+        let identity = omdrop_identity::Identity {
+            source: omdrop_identity::Source::Disk,
+            certificate_pem: std::fs::read(&cert_path).unwrap(),
+            key_pem: zeroize::Zeroizing::new(std::fs::read(&key_path).unwrap()),
+            record: None,
+            warnings: Vec::new(),
+        };
+        let srv_cfg =
+            omdrop_proto::tls::server_config(&identity, omdrop_proto::tls::ClientAuth::None)
+                .unwrap();
+        let cli_cfg = omdrop_proto::tls::client_config(&identity).unwrap();
+        let server = rustls::ServerConnection::new(srv_cfg).unwrap();
+        let name = ServerName::IpAddress(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into());
+        let client = ClientConnection::new(cli_cfg, name).unwrap();
+        let mut stream = StreamOwned::new(
+            client,
+            WriteTap::new(ScriptedTransport::new(server, script)),
+        );
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+        }
+        stream.sock.inner.armed = true;
+        stream
+    }
+
+    #[test]
+    fn write_tap_records_etimedout_masked_by_rustls_epipe() {
+        let mut stream = handshaked_tls_tap(vec![
+            WriteStep::Partial(16),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EPIPE)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EPIPE)),
+        ]);
+        // First write consumes plaintext while rustls discards ETIMEDOUT from its flush.
+        assert_eq!(stream.write(b"first upload chunk").unwrap(), 18);
+        let surfaced = stream.write(b"second upload chunk").unwrap_err();
+        assert_eq!(surfaced.raw_os_error(), Some(libc::EPIPE));
+        assert_eq!(
+            stream.sock.first_write_error(),
+            Some(TransportWriteError {
+                kind: io::ErrorKind::TimedOut,
+                raw_os_error: Some(libc::ETIMEDOUT),
+            })
+        );
+    }
+
+    #[test]
+    fn write_tap_records_econnreset_masked_by_rustls_epipe() {
+        let mut stream = handshaked_tls_tap(vec![
+            WriteStep::Error(io::Error::from_raw_os_error(libc::ECONNRESET)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EPIPE)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EPIPE)),
+        ]);
+        assert_eq!(stream.write(b"first upload chunk").unwrap(), 18);
+        let surfaced = stream.write(b"second upload chunk").unwrap_err();
+        assert_eq!(surfaced.raw_os_error(), Some(libc::EPIPE));
+        assert_eq!(
+            stream.sock.first_write_error(),
+            Some(TransportWriteError {
+                kind: io::ErrorKind::ConnectionReset,
+                raw_os_error: Some(libc::ECONNRESET),
+            })
+        );
+    }
+
+    #[test]
+    fn write_tap_ignores_transient_interrupted_and_would_block_before_success() {
+        let mut stream = handshaked_tls_tap(vec![
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EINTR)),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EAGAIN)),
+            WriteStep::Partial(7),
+            WriteStep::Error(io::Error::from_raw_os_error(libc::EINTR)),
+            WriteStep::Partial(11),
+        ]);
+        let payload = b"0123456789abcdef-transient-recovery";
+        stream.write_all(payload).unwrap();
+        loop {
+            match stream.flush() {
+                Ok(()) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => panic!("unexpected flush error: {e}"),
+            }
+        }
+        assert!(
+            stream.sock.inner.script.is_empty(),
+            "all scripted steps ran"
+        );
+        assert_eq!(stream.sock.first_write_error(), None);
+
+        let transport = &mut stream.sock.inner;
+        let mut cursor = io::Cursor::new(&transport.to_server);
+        let mut received = Vec::new();
+        while (cursor.position() as usize) < transport.to_server.len() {
+            transport.server.read_tls(&mut cursor).unwrap();
+            transport.server.process_new_packets().unwrap();
+            let mut buf = [0u8; 64];
+            loop {
+                match transport.server.reader().read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected server read error: {e}"),
+                }
+            }
+        }
+        assert_eq!(received, payload);
     }
 }
