@@ -15,7 +15,7 @@ use omdrop_proto::tls::{ClientAuth, client_config, server_config};
 use omdrop_send::client::{Client, Outgoing, Sender};
 use omdrop_send::error::PyErr;
 use omdrop_send::http::{Body, Conn, Endpoint, ExchangePhase};
-use omdrop_send::log::{Logger, Sink};
+use omdrop_send::log::Logger;
 use rustls::{ServerConnection, StreamOwned};
 
 struct Material {
@@ -207,7 +207,7 @@ fn upload_failure_preserves_original_error_and_drops_connection() {
     let file = dir.path().join("payload.bin");
     std::fs::write(&file, b"hello upload diagnostics").unwrap();
     let out = Outgoing::new(&file).unwrap();
-    let log = Logger::new(Sink::Silent);
+    let log = Logger::capture();
     let mut client = Client::new(&sender, ep, &log);
     let err = client
         .upload(&[out])
@@ -217,4 +217,21 @@ fn upload_failure_preserves_original_error_and_drops_connection() {
         client.conn.is_none(),
         "failed upload drops its connection after sampling diagnostics"
     );
+    let warnings: Vec<String> = log
+        .captured()
+        .into_iter()
+        .filter(|line| line.starts_with("WARNING:airdrop:upload failure: "))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected exactly one upload failure diagnostic, got {warnings:?}"
+    );
+    let diag = &warnings[0];
+    assert!(diag.contains("phase=response_read"), "{diag}");
+    assert!(diag.contains("observed=would_block"), "{diag}");
+    assert!(diag.contains(&format!("errno={}", libc::EAGAIN)), "{diag}");
+    assert!(diag.contains("state=ESTABLISHED(1)"), "{diag}");
+    assert!(diag.contains("snd_mss="), "{diag}");
+    assert!(diag.contains("rto="), "{diag}");
 }

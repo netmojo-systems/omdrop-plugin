@@ -2,6 +2,7 @@
 //! TLS connection that is opened on first use and kept until someone replaces
 //! it (airdrop-send.py's `AirDropClient`).
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -290,7 +291,7 @@ impl<'a> Client<'a> {
         if self.conn.as_ref().is_none_or(|c| c.closed)
             && let Err(e) = self.reconnect()
         {
-            if let FailureDiag::Upload(started) = diag {
+            if let FailureDiag::Upload { started, .. } = diag {
                 self.log.warning(
                     "airdrop",
                     &format_upload_failure(UploadPhase::Connect, started.elapsed(), &e, None),
@@ -320,15 +321,26 @@ impl<'a> Client<'a> {
             Err((phase, e)) => {
                 // Sample TCP_INFO while the upload socket fd is still open; never mask `e`.
                 let sampled = match diag {
-                    FailureDiag::Upload(started) => Some((started, conn.tcp_info())),
+                    FailureDiag::Upload {
+                        started,
+                        local_read_failed,
+                    } => {
+                        let phase =
+                            if phase == ExchangePhase::RequestWrite && local_read_failed.get() {
+                                UploadPhase::LocalRead
+                            } else {
+                                UploadPhase::Exchange(phase)
+                            };
+                        Some((phase, started, conn.tcp_info()))
+                    }
                     FailureDiag::None => None,
                 };
                 // A failed exchange leaves the connection in an unknown state.
                 self.conn = None;
-                if let Some((started, info)) = sampled {
+                if let Some((phase, started, info)) = sampled {
                     self.log.warning(
                         "airdrop",
-                        &format_upload_failure(phase.into(), started.elapsed(), &e, Some(&info)),
+                        &format_upload_failure(phase, started.elapsed(), &e, Some(&info)),
                     );
                 }
                 return Err(e);
@@ -558,6 +570,7 @@ impl<'a> Client<'a> {
         let mut cpio_bytes = 0u64;
         let mut dvzip_bytes = 0u64;
         let mut kept: Option<Vec<u8>> = (mode == debugdump::Mode::Sensitive).then(Vec::new);
+        let local_read_failed = Cell::new(false);
         let log = self.log;
         let mut produce = |w: &mut dyn Write| -> io::Result<()> {
             let wire = Counting {
@@ -575,11 +588,21 @@ impl<'a> Client<'a> {
             let mut meter = Meter::new(log, total);
             for f in files {
                 let mut data = &f.file;
-                data.seek(SeekFrom::Start(0))?;
-                let meta = f.file.metadata()?;
+                if let Err(e) = data.seek(SeekFrom::Start(0)) {
+                    local_read_failed.set(true);
+                    return Err(e);
+                }
+                let meta = match f.file.metadata() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        local_read_failed.set(true);
+                        return Err(e);
+                    }
+                };
                 let mut metered = Metered {
                     inner: data,
                     meter: &mut meter,
+                    failed: &local_read_failed,
                 };
                 cpio.append_file(&f.name, &meta, &mut metered)?;
             }
@@ -601,7 +624,10 @@ impl<'a> Client<'a> {
             "/Upload",
             Body::Stream(&mut produce),
             &headers,
-            FailureDiag::Upload(started),
+            FailureDiag::Upload {
+                started,
+                local_read_failed: &local_read_failed,
+            },
         );
         // The request dump, as Python wrote it: the body itself only when
         // sensitive dumps were asked for, otherwise its size.
@@ -636,39 +662,34 @@ impl<'a> Client<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum FailureDiag {
+enum FailureDiag<'a> {
     None,
-    Upload(Instant),
+    Upload {
+        started: Instant,
+        local_read_failed: &'a Cell<bool>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UploadPhase {
     Connect,
-    RequestWrite,
-    ResponseRead,
+    LocalRead,
+    Exchange(ExchangePhase),
 }
 
 impl UploadPhase {
     fn as_str(self) -> &'static str {
         match self {
             UploadPhase::Connect => "connect",
-            UploadPhase::RequestWrite => "request_write",
-            UploadPhase::ResponseRead => "response_read",
-        }
-    }
-}
-
-impl From<ExchangePhase> for UploadPhase {
-    fn from(phase: ExchangePhase) -> Self {
-        match phase {
-            ExchangePhase::RequestWrite => UploadPhase::RequestWrite,
-            ExchangePhase::ResponseRead => UploadPhase::ResponseRead,
+            UploadPhase::LocalRead => "local_read",
+            UploadPhase::Exchange(phase) => phase.as_str(),
         }
     }
 }
 
 /// Strictly observed failure surface without inferring unproven causes (e.g.
-/// `ETIMEDOUT` does not prove `TCP_USER_TIMEOUT`; `EPIPE` does not prove peer FIN/RST).
+/// `EAGAIN` may be non-blocking I/O or a timeout; `ETIMEDOUT` does not prove
+/// `TCP_USER_TIMEOUT`; `EPIPE` does not prove peer FIN/RST).
 fn classify_upload_error(err: &io::Error) -> &'static str {
     if let Some(py) = err.get_ref().and_then(|e| e.downcast_ref::<PyErr>()) {
         return match py.class {
@@ -678,12 +699,14 @@ fn classify_upload_error(err: &io::Error) -> &'static str {
         };
     }
     match (err.kind(), err.raw_os_error()) {
-        (_, Some(libc::EAGAIN)) => "socket_timeout",
+        (_, Some(libc::EAGAIN)) => "would_block",
         (_, Some(libc::ETIMEDOUT)) => "etimedout",
         (io::ErrorKind::TimedOut, None) => "timeout",
         (io::ErrorKind::UnexpectedEof, _) => "eof",
-        (_, Some(libc::ECONNRESET | libc::ECONNABORTED)) => "reset",
-        (_, Some(libc::EPIPE | libc::ESHUTDOWN)) => "broken_pipe",
+        (_, Some(libc::ECONNRESET)) => "reset",
+        (_, Some(libc::ECONNABORTED)) => "aborted",
+        (_, Some(libc::EPIPE)) => "broken_pipe",
+        (_, Some(libc::ESHUTDOWN)) => "shutdown",
         (_, Some(libc::EINTR)) => "interrupted",
         _ => "unknown",
     }
@@ -771,14 +794,18 @@ impl<'l> Meter<'l> {
 }
 
 /// A file read into the archive, counted as it goes.
-struct Metered<'m, 'l, R: Read> {
+struct Metered<'m, 'l, 'f, R: Read> {
     inner: R,
     meter: &'m mut Meter<'l>,
+    failed: &'f Cell<bool>,
 }
 
-impl<R: Read> Read for Metered<'_, '_, R> {
+impl<R: Read> Read for Metered<'_, '_, '_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
+        let n = self
+            .inner
+            .read(buf)
+            .inspect_err(|_| self.failed.set(true))?;
         self.meter.add(n as u64);
         Ok(n)
     }
@@ -891,7 +918,7 @@ mod tests {
         );
         assert_eq!(
             classify_upload_error(&io::Error::from_raw_os_error(libc::EAGAIN)),
-            "socket_timeout"
+            "would_block"
         );
         assert_eq!(
             classify_upload_error(&io::Error::from_raw_os_error(libc::ETIMEDOUT)),
@@ -914,8 +941,16 @@ mod tests {
             "reset"
         );
         assert_eq!(
+            classify_upload_error(&io::Error::from_raw_os_error(libc::ECONNABORTED)),
+            "aborted"
+        );
+        assert_eq!(
             classify_upload_error(&io::Error::from_raw_os_error(libc::EPIPE)),
             "broken_pipe"
+        );
+        assert_eq!(
+            classify_upload_error(&io::Error::from_raw_os_error(libc::ESHUTDOWN)),
+            "shutdown"
         );
         assert_eq!(
             classify_upload_error(&io::Error::from_raw_os_error(libc::EINTR)),
@@ -929,7 +964,7 @@ mod tests {
         let err = io::Error::from_raw_os_error(libc::EPIPE);
         let unsupported = Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
         let line = format_upload_failure(
-            UploadPhase::RequestWrite,
+            UploadPhase::Exchange(ExchangePhase::RequestWrite),
             Duration::from_millis(1250),
             &err,
             Some(&unsupported),
@@ -941,7 +976,7 @@ mod tests {
 
         let empty = Ok(TcpInfo::default());
         let line = format_upload_failure(
-            UploadPhase::ResponseRead,
+            UploadPhase::Exchange(ExchangePhase::ResponseRead),
             Duration::from_secs(3),
             &io::Error::new(io::ErrorKind::UnexpectedEof, "eof"),
             Some(&empty),
@@ -949,6 +984,17 @@ mod tests {
         assert_eq!(
             line,
             "upload failure: phase=response_read elapsed=3.00s observed=eof errno=none tcp_info=empty"
+        );
+
+        let line = format_upload_failure(
+            UploadPhase::LocalRead,
+            Duration::from_millis(500),
+            &io::Error::from_raw_os_error(libc::EIO),
+            None,
+        );
+        assert_eq!(
+            line,
+            "upload failure: phase=local_read elapsed=0.50s observed=unknown errno=5 tcp_info=none"
         );
 
         let info = Ok(TcpInfo {
@@ -959,7 +1005,7 @@ mod tests {
             ..TcpInfo::default()
         });
         let line = format_upload_failure(
-            UploadPhase::RequestWrite,
+            UploadPhase::Exchange(ExchangePhase::RequestWrite),
             Duration::from_secs(10),
             &io::Error::from_raw_os_error(libc::ETIMEDOUT),
             Some(&info),
