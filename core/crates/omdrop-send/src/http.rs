@@ -28,12 +28,12 @@ const MAX_HEAD_BYTES: usize = 64 << 10;
 /// Chunk size for a streamed (chunked) request body.
 const CHUNK_BYTES: usize = 64 << 10;
 
-/// The Upload socket's cap on TCP's retransmission timeout (#79): through an
-/// AWDL blackout, keep retrying every 1.3 s instead of backing off to minutes,
-/// so the first frame after the peer returns is answered.
+/// Requests a 1.3 s ceiling on TCP's retransmission timeout (#79) to limit
+/// multi-minute backoff across an AWDL blackout.
 const UPLOAD_RTO_MAX_MS: libc::c_int = 1300;
-/// How long the capped Upload keeps retrying without an ACK: without it, the
-/// kernel's tcp_retries2 model gives a 1.3 s cap only about 18 s.
+/// Linux `TCP_USER_TIMEOUT` recovery bound in ms (measured from the first
+/// retransmission of an unbroken recovery episode, not the last ACK): without
+/// it, `tcp_retries2` gives a 1.3 s cap only about 18 s.
 const UPLOAD_USER_TIMEOUT_MS: libc::c_int = 120_000;
 /// From linux/tcp.h (Linux 6.15); libc does not define it yet.
 const TCP_RTO_MAX_MS: libc::c_int = 44;
