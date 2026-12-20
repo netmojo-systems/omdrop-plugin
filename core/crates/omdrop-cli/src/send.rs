@@ -1393,6 +1393,12 @@ mod tests {
             Some((false, "Sent https://example.com/".into()))
         );
         assert_eq!(n("DEBUG something else"), None);
+        assert_eq!(
+            n(
+                "2026-12-18 11:30:00,000 WARNING airdrop: upload failure: phase=request_write elapsed=10.00s observed=etimedout errno=110 state=ESTABLISHED(1) snd_mss=48B"
+            ),
+            None
+        );
     }
 
     #[test]
