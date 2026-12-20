@@ -198,12 +198,12 @@ pub struct Options {
     pub model: String,
     pub verbose: bool,
     pub keys: Option<PathBuf>,
-    /// Cap the Upload socket's retransmission timeout (#79): `OMDROP_UPLOAD_RTO_CAP`.
+    /// Cap the Upload socket's retransmission timeout (`OMDROP_UPLOAD_RTO_CAP`).
     pub upload_rto_cap: bool,
 }
 
 /// `OMDROP_UPLOAD_RTO_CAP`'s value when it is unset or empty.
-const UPLOAD_RTO_CAP_DEFAULT: bool = false;
+const UPLOAD_RTO_CAP_DEFAULT: bool = true;
 
 /// `OMDROP_UPLOAD_RTO_CAP`: `1` turns the Upload's retransmission cap on, `0` off.
 fn upload_rto_cap(v: Option<&str>) -> Result<bool, String> {
@@ -1022,8 +1022,8 @@ mod tests {
 
     #[test]
     fn the_upload_cap_switch_takes_only_0_or_1() {
-        assert_eq!(upload_rto_cap(None), Ok(UPLOAD_RTO_CAP_DEFAULT));
-        assert_eq!(upload_rto_cap(Some("")), Ok(UPLOAD_RTO_CAP_DEFAULT));
+        assert_eq!(upload_rto_cap(None), Ok(true));
+        assert_eq!(upload_rto_cap(Some("")), Ok(true));
         assert_eq!(upload_rto_cap(Some("1")), Ok(true));
         assert_eq!(upload_rto_cap(Some("0")), Ok(false));
         for bad in ["yes", "true", " 1", "2"] {
