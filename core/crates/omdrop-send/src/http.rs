@@ -28,7 +28,7 @@ const MAX_HEAD_BYTES: usize = 64 << 10;
 /// Chunk size for a streamed (chunked) request body.
 const CHUNK_BYTES: usize = 64 << 10;
 
-/// Requests a 1.3 s ceiling on TCP's retransmission timeout (#79) to limit
+/// Requests a 1.3 s ceiling on TCP's retransmission timeout to limit
 /// multi-minute backoff across an AWDL blackout.
 const UPLOAD_RTO_MAX_MS: libc::c_int = 1300;
 /// Linux `TCP_USER_TIMEOUT` recovery bound in ms (measured from the first
@@ -339,7 +339,7 @@ impl Conn {
         self.stream.sock.set_op(op)
     }
 
-    /// Bound this connection's retransmissions for the Upload (#79).
+    /// Bound this connection's retransmissions for the Upload.
     pub fn bound_upload_retransmits(&self) -> io::Result<UploadTcp> {
         bound_upload_retransmits(&self.stream.sock.sock)
     }

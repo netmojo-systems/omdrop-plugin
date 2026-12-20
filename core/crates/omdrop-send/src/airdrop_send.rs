@@ -198,7 +198,7 @@ pub struct Options {
     pub model: String,
     pub verbose: bool,
     pub keys: Option<PathBuf>,
-    /// Cap the Upload socket's retransmission timeout (#79): `OMDROP_UPLOAD_RTO_CAP`.
+    /// Cap the Upload socket's retransmission timeout (`OMDROP_UPLOAD_RTO_CAP`).
     pub upload_rto_cap: bool,
 }
 
