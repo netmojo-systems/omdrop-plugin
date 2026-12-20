@@ -8,6 +8,7 @@
 //! stderr, in Python's bare `LEVEL:logger:message` form.
 
 use std::io::Write;
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Where log records go.
@@ -39,19 +40,41 @@ impl Level {
     }
 }
 
+#[derive(Debug)]
+enum Target {
+    Sink(Sink),
+    Capture(Mutex<Vec<String>>),
+}
+
 /// The program's logger. `t()` is the `+  0.41s` elapsed-time stamp every
 /// `send` line starts with.
 #[derive(Debug)]
 pub struct Logger {
-    sink: Sink,
+    target: Target,
     t0: Instant,
 }
 
 impl Logger {
     pub fn new(sink: Sink) -> Logger {
         Logger {
-            sink,
+            target: Target::Sink(sink),
             t0: Instant::now(),
+        }
+    }
+
+    /// Capture emitted log records in memory as `LEVEL:logger:message` for tests.
+    pub fn capture() -> Logger {
+        Logger {
+            target: Target::Capture(Mutex::new(Vec::new())),
+            t0: Instant::now(),
+        }
+    }
+
+    /// Records captured by [`Logger::capture`], or empty for non-capturing loggers.
+    pub fn captured(&self) -> Vec<String> {
+        match &self.target {
+            Target::Capture(buf) => buf.lock().expect("log buffer poisoned").clone(),
+            Target::Sink(_) => Vec::new(),
         }
     }
 
@@ -85,19 +108,24 @@ impl Logger {
     fn emit(&self, level: Level, logger: &str, msg: &str) {
         // Python's StreamHandler flushes every record, so a pipe reader sees
         // each line as it happens; write and flush one line at a time.
-        match self.sink {
-            Sink::Silent => {}
-            Sink::Transfer => {
+        match &self.target {
+            Target::Sink(Sink::Silent) => {}
+            Target::Sink(Sink::Transfer) => {
                 let line = format!("{} {} {logger}: {msg}\n", timestamp(), level.name());
                 let mut out = std::io::stdout().lock();
                 let _ = out.write_all(line.as_bytes());
                 let _ = out.flush();
             }
-            Sink::Warnings if level >= Level::Warning => {
+            Target::Sink(Sink::Warnings) if level >= Level::Warning => {
                 let line = format!("{}:{logger}:{msg}\n", level.name());
                 let _ = std::io::stderr().lock().write_all(line.as_bytes());
             }
-            Sink::Warnings => {}
+            Target::Sink(Sink::Warnings) => {}
+            Target::Capture(buf) => {
+                buf.lock()
+                    .expect("log buffer poisoned")
+                    .push(format!("{}:{logger}:{msg}", level.name()));
+            }
         }
     }
 }
