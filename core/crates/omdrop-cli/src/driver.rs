@@ -26,11 +26,11 @@ pub const DRIVER_PKG: &str = "brcmfmac-awdl-dkms";
 /// drift away from what anyone reviewed. It also appears literally in the
 /// build script below, because a baseline scanner cannot resolve a variable;
 /// a test keeps the two equal.
-pub const DRIVER_COMMIT: &str = "59090897cc36ba16cb884efd64db15115b7a0320";
+pub const DRIVER_COMMIT: &str = "2efc5ec3d2a1dd7f36c13f4ab39ed7a3d7d44f8a";
 /// The package version that commit builds. install-driver rebuilds any older
 /// installed driver: a fix inside the helper changes nothing a feature probe
 /// could see.
-const DRIVER_VERSION: &str = "0.11.0";
+const DRIVER_VERSION: &str = "0.12.0";
 
 /// The hook API accepted by `omdrop-radio start`, independent of the
 /// backend package's version.
@@ -711,7 +711,7 @@ fn build_script(self_q: &str, source: DriverSource, ufw: bool) -> String {
                 env_nonempty("XDG_CACHE_HOME").unwrap_or_else(|| format!("{}/.cache", home()));
             let src = shell_quote(&format!("{cache}/omdrop/omdrop-awdl"));
             build.push_str(&format!(
-                "\nmkdir -p \"$(dirname {src})\"\nif [ -d {src}/.git ]; then\n  git -C {src} fetch --quiet origin\nelse\n  git clone --quiet {DRIVER_REPO} {src}\nfi\necho 'Building driver commit {DRIVER_COMMIT}'\ngit -C {src} checkout --detach 59090897cc36ba16cb884efd64db15115b7a0320 && makepkg --dir {src} -si || exit $?"
+                "\nmkdir -p \"$(dirname {src})\"\nif [ -d {src}/.git ]; then\n  git -C {src} fetch --quiet origin\nelse\n  git clone --quiet {DRIVER_REPO} {src}\nfi\necho 'Building driver commit {DRIVER_COMMIT}'\ngit -C {src} checkout --detach 2efc5ec3d2a1dd7f36c13f4ab39ed7a3d7d44f8a && makepkg --dir {src} -si || exit $?"
             ));
         }
     }
