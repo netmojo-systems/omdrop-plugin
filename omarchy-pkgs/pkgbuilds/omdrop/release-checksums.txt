@@ -1,0 +1,2 @@
+b785139a8d454a56017fe37bc3ded88e6e99d684a5a117cb68eafbfc58959554  omdrop-1.0.2-1-aarch64.pkg.tar.zst
+b00abf7a37c8937ea3ed560e37bc5ce247b97cb72726e1347a068d12fb4edf09  omdrop-1.0.2-1-x86_64.pkg.tar.zst
