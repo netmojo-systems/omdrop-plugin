@@ -35,6 +35,14 @@ pub const HEADERS: [(&str, &str); 6] = [
 /// empty Discover still produced no UI on an iPhone.
 pub const DEVICE_SUPPORT_FLAGS: i64 = 111611;
 
+/// Grace window after `/Upload` `200 OK` before closing the TCP socket.
+///
+/// macOS `sharingd` writes `200 OK` and tears down its receive handler
+/// asynchronously a few milliseconds later; if the client's TCP FIN arrives
+/// first, `sharingd` cancels the transfer and deletes the received file.
+/// Returns immediately if the peer closes its side sooner.
+const UPLOAD_POST_OK_CLOSE_WAIT: Duration = Duration::from_millis(250);
+
 /// Who we are to a receiver, and the TLS identity that says so.
 pub struct Sender {
     pub tls: Arc<ClientConfig>,
@@ -641,6 +649,11 @@ impl<'a> Client<'a> {
                     );
                 }
             }
+        }
+        if let Ok((true, _)) = &result
+            && let Some(conn) = self.conn.as_mut()
+        {
+            conn.await_peer_close(UPLOAD_POST_OK_CLOSE_WAIT);
         }
         result.map(|(ok, _)| ok)
     }

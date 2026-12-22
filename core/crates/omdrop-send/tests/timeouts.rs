@@ -321,3 +321,132 @@ fn upload_early_eof_logs_eof_and_preserves_incomplete_read() {
     assert!(diag.contains("snd_mss="), "{diag}");
     assert!(diag.contains("rto="), "{diag}");
 }
+
+fn serve_upload_ok(
+    m: &Material,
+    close_after_ok: bool,
+) -> (u16, std::sync::mpsc::Receiver<Duration>) {
+    let config: Arc<rustls::ServerConfig> =
+        server_config(&identity(&m.cert, &m.key, None), ClientAuth::None).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), sock);
+        let mut buf = [0u8; 4096];
+        let mut req = Vec::new();
+        loop {
+            if let Some(hdr_end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let body = &req[hdr_end + 4..];
+                if body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n") {
+                    break;
+                }
+            }
+            match tls.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let _ = tls.flush();
+        let answered = Instant::now();
+        if close_after_ok {
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            let _ = tx.send(answered.elapsed());
+            return;
+        }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(5)));
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = tx.send(answered.elapsed());
+    });
+    (port, rx)
+}
+
+#[test]
+fn upload_waits_briefly_for_keepalive_peer_before_closing() {
+    let m = material();
+    let (port, close_rx) = serve_upload_ok(&m, false);
+    let tls = client_config(&identity(&m.cert, &m.key, None)).unwrap();
+    let ep = Endpoint::resolve("127.0.0.1", port, "lo").unwrap();
+    let sender = Sender {
+        tls,
+        record: None,
+        computer_name: "test".to_owned(),
+        computer_model: "Linux".to_owned(),
+        service_id: "001122334455".to_owned(),
+        iface: "lo".to_owned(),
+        verbose: false,
+        auth_tag: None,
+        should_convert: false,
+        op_timeout: Some(Duration::from_secs(2)),
+        bound_upload: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("payload.bin");
+    std::fs::write(&file, b"hello keepalive post-ok wait").unwrap();
+    let out = Outgoing::new(&file).unwrap();
+    let log = Logger::capture();
+    let start = Instant::now();
+    let mut client = Client::new(&sender, ep, &log);
+    assert!(client.upload(&[out]).expect("upload must succeed"));
+    drop(client);
+    let total = start.elapsed();
+    let fin_delay = close_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server must observe client close");
+    assert!(
+        fin_delay >= Duration::from_millis(180),
+        "client closed too soon after 200 OK: {fin_delay:?}"
+    );
+    assert!(
+        total < Duration::from_millis(1500),
+        "post-OK close wait must stay bounded: {total:?}"
+    );
+}
+
+#[test]
+fn upload_returns_immediately_when_peer_closes_after_ok() {
+    let m = material();
+    let (port, _close_rx) = serve_upload_ok(&m, true);
+    let tls = client_config(&identity(&m.cert, &m.key, None)).unwrap();
+    let ep = Endpoint::resolve("127.0.0.1", port, "lo").unwrap();
+    let sender = Sender {
+        tls,
+        record: None,
+        computer_name: "test".to_owned(),
+        computer_model: "Linux".to_owned(),
+        service_id: "001122334455".to_owned(),
+        iface: "lo".to_owned(),
+        verbose: false,
+        auth_tag: None,
+        should_convert: false,
+        op_timeout: Some(Duration::from_secs(2)),
+        bound_upload: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("payload.bin");
+    std::fs::write(&file, b"hello immediate peer close").unwrap();
+    let out = Outgoing::new(&file).unwrap();
+    let log = Logger::capture();
+    let start = Instant::now();
+    let mut client = Client::new(&sender, ep, &log);
+    assert!(client.upload(&[out]).expect("upload must succeed"));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(180),
+        "peer closed immediately, wait should not block: {elapsed:?}"
+    );
+    assert!(
+        client.conn.as_ref().is_some_and(|c| c.closed),
+        "peer close marks connection closed"
+    );
+}
