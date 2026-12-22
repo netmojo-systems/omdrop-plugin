@@ -609,6 +609,54 @@ impl Conn {
         self.stream.sock.sock.first_write_error()
     }
 
+    /// Wait up to `wait` (capped by any connection deadline) for the peer to
+    /// close its side after a completed exchange.
+    ///
+    /// Some receivers (notably macOS `sharingd` after `/Upload` `200 OK`) tear
+    /// down their receive handler asynchronously a few milliseconds after
+    /// writing the HTTP response; if the client's TCP FIN arrives first, the
+    /// receiver treats it as a cancellation and deletes the received file.
+    /// Waiting briefly avoids beating that teardown while returning right away
+    /// when the peer closes immediately.
+    pub fn await_peer_close(&mut self, wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let prev_op = self.stream.sock.op;
+        let prev_deadline = self.stream.sock.deadline;
+        let capped_end = match prev_deadline {
+            Some(d) => d.min(now + wait),
+            None => now + wait,
+        };
+        if capped_end <= now {
+            return;
+        }
+        self.stream.sock.deadline = Some(capped_end);
+        let mut buf = [0u8; 64];
+        loop {
+            match self.stream.read(&mut buf) {
+                Ok(0) => {
+                    self.closed = true;
+                    break;
+                }
+                Ok(_) => break,
+                Err(e) => match e.kind() {
+                    io::ErrorKind::Interrupted if Instant::now() < capped_end => continue,
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => break,
+                    _ => {
+                        if Instant::now() < capped_end {
+                            self.closed = true;
+                        }
+                        break;
+                    }
+                },
+            }
+        }
+        self.stream.sock.deadline = prev_deadline;
+        let _ = self.stream.sock.set_op(prev_op);
+    }
+
     /// POST and read the whole answer.
     pub fn post(
         &mut self,
