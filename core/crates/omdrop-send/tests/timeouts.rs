@@ -325,7 +325,7 @@ fn upload_early_eof_logs_eof_and_preserves_incomplete_read() {
 fn serve_upload_ok(
     m: &Material,
     close_after_ok: bool,
-) -> (u16, std::sync::mpsc::Receiver<Duration>) {
+) -> (u16, std::sync::mpsc::Receiver<(Instant, Duration)>) {
     let config: Arc<rustls::ServerConfig> =
         server_config(&identity(&m.cert, &m.key, None), ClientAuth::None).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -356,7 +356,7 @@ fn serve_upload_ok(
         if close_after_ok {
             tls.conn.send_close_notify();
             let _ = tls.flush();
-            let _ = tx.send(answered.elapsed());
+            let _ = tx.send((answered, answered.elapsed()));
             return;
         }
         let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(5)));
@@ -366,7 +366,7 @@ fn serve_upload_ok(
                 Ok(_) => {}
             }
         }
-        let _ = tx.send(answered.elapsed());
+        let _ = tx.send((answered, answered.elapsed()));
     });
     (port, rx)
 }
@@ -400,7 +400,7 @@ fn upload_waits_briefly_for_keepalive_peer_before_closing() {
     assert!(client.upload(&[out]).expect("upload must succeed"));
     drop(client);
     let total = start.elapsed();
-    let fin_delay = close_rx
+    let (_, fin_delay) = close_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("server must observe client close");
     assert!(
@@ -416,7 +416,7 @@ fn upload_waits_briefly_for_keepalive_peer_before_closing() {
 #[test]
 fn upload_returns_immediately_when_peer_closes_after_ok() {
     let m = material();
-    let (port, _close_rx) = serve_upload_ok(&m, true);
+    let (port, close_rx) = serve_upload_ok(&m, true);
     let tls = client_config(&identity(&m.cert, &m.key, None)).unwrap();
     let ep = Endpoint::resolve("127.0.0.1", port, "lo").unwrap();
     let sender = Sender {
@@ -437,13 +437,16 @@ fn upload_returns_immediately_when_peer_closes_after_ok() {
     std::fs::write(&file, b"hello immediate peer close").unwrap();
     let out = Outgoing::new(&file).unwrap();
     let log = Logger::capture();
-    let start = Instant::now();
     let mut client = Client::new(&sender, ep, &log);
     assert!(client.upload(&[out]).expect("upload must succeed"));
-    let elapsed = start.elapsed();
+    let done = Instant::now();
+    let (answered, _) = close_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server must send 200 OK");
+    let after_ok = done.saturating_duration_since(answered);
     assert!(
-        elapsed < Duration::from_millis(180),
-        "peer closed immediately, wait should not block: {elapsed:?}"
+        after_ok < Duration::from_millis(180),
+        "peer closed immediately, wait after 200 OK should not block: {after_ok:?}"
     );
     assert!(
         client.conn.as_ref().is_some_and(|c| c.closed),
